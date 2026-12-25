@@ -10,6 +10,7 @@ const BLOCKED_SERIES = new Set([
 
 const NSE_HOST = "www.nseindia.com";
 const YAHOO_HOST = "query1.finance.yahoo.com";
+const GOOGLE_NEWS_HOST = "news.google.com";
 const TG_HOST = "api.telegram.org";
 
 const BROWSER_HEADERS = {
@@ -30,6 +31,15 @@ function escapeHtml(str) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
+}
+
+function decodeXmlEntities(str) {
+  return String(str || "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
 }
 
 function parseCleanNumber(val) {
@@ -220,7 +230,51 @@ async function fetchFromYahooIndia(maxCount) {
     .slice(0, maxCount);
 }
 
+// Always returns a clickable news link + short headline (Google News India RSS -> Yahoo Search -> Guaranteed NSE/News Search link)
 async function fetchLatestStockNews(symbol) {
+  const fallbackSearchUrl = new URL("/search", `https://${GOOGLE_NEWS_HOST}`);
+  fallbackSearchUrl.searchParams.set("q", `${symbol} NSE share news`);
+  fallbackSearchUrl.searchParams.set("hl", "en-IN");
+  fallbackSearchUrl.searchParams.set("gl", "IN");
+  fallbackSearchUrl.searchParams.set("ceid", "IN:en");
+
+  // 1. Try Google News India RSS feed (reliable for Indian NSE stocks)
+  try {
+    const rssUrl = new URL("/rss/search", `https://${GOOGLE_NEWS_HOST}`);
+    rssUrl.searchParams.set("q", `${symbol} NSE stock`);
+    rssUrl.searchParams.set("hl", "en-IN");
+    rssUrl.searchParams.set("gl", "IN");
+    rssUrl.searchParams.set("ceid", "IN:en");
+
+    const res = await fetch(rssUrl.toString(), {
+      headers: {
+        "User-Agent": BROWSER_HEADERS["User-Agent"],
+        "Accept": "application/rss+xml, application/xml, text/xml"
+      }
+    });
+
+    if (res.ok) {
+      const xml = await res.text();
+      const itemMatch = xml.match(/<item>([\s\S]*?)<\/item>/i);
+      if (itemMatch) {
+        const block = itemMatch[1];
+        const titleMatch = block.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
+        const linkMatch = block.match(/<link>([\s\S]*?)<\/link>/i);
+        if (titleMatch && linkMatch) {
+          const cleanTitle = decodeXmlEntities(titleMatch[1]).replace(/\s+-\s+[^-]+$/, "").trim();
+          const cleanLink = decodeXmlEntities(linkMatch[1]).trim();
+          if (cleanTitle && cleanLink.startsWith("http")) {
+            const shortTitle = cleanTitle.length > 36 ? `${cleanTitle.slice(0, 33)}...` : cleanTitle;
+            return { title: shortTitle, link: cleanLink };
+          }
+        }
+      }
+    }
+  } catch (e) {
+    // Fall through to Yahoo search
+  }
+
+  // 2. Try Yahoo Finance Search API
   try {
     const searchUrl = new URL("/v1/finance/search", `https://${YAHOO_HOST}`);
     searchUrl.searchParams.set("q", `${symbol}.NS`);
@@ -234,21 +288,21 @@ async function fetchLatestStockNews(symbol) {
       }
     });
 
-    if (!res.ok) return null;
-    const json = await res.json();
-    const newsList = json?.news || [];
-    if (!newsList.length) return null;
-
-    const topItem = newsList[0];
-    const title = String(topItem.title || "").trim();
-    const link = String(topItem.link || "").trim();
-    if (!title) return null;
-
-    const shortTitle = title.length > 42 ? `${title.slice(0, 39)}...` : title;
-    return { title: shortTitle, link };
+    if (res.ok) {
+      const json = await res.json();
+      const topItem = json?.news?.[0];
+      if (topItem?.title && topItem?.link) {
+        const title = String(topItem.title).trim();
+        const shortTitle = title.length > 36 ? `${title.slice(0, 33)}...` : title;
+        return { title: shortTitle, link: String(topItem.link).trim() };
+      }
+    }
   } catch (e) {
-    return null;
+    // Fall through to guaranteed link
   }
+
+  // 3. Always return a clickable Google News search link so 🔗 is never missing
+  return { title: `${symbol} News`, link: fallbackSearchUrl.toString() };
 }
 
 async function fetchTopGainers(maxCount = DEFAULT_LIMIT, indexName = DEFAULT_INDEX) {
@@ -349,7 +403,7 @@ async function buildSingleMessage(gainers, prevStateMap = {}, label = DEFAULT_IN
     nextStateMap[s.symbol] = { vol: analysis.vol, ltp: analysis.ltp };
     analyzedItems.push({ stock: s, rank, analysis });
 
-    if ((analysis.isIntradayPick || analysis.isLongTermPick) && newsTargets.length < 5) {
+    if ((analysis.isIntradayPick || analysis.isLongTermPick) && newsTargets.length < 6) {
       newsTargets.push(s.symbol);
     }
   });
@@ -390,11 +444,9 @@ async function buildSingleMessage(gainers, prevStateMap = {}, label = DEFAULT_IN
 
     let newsPart = "";
     const stockNews = newsMap.get(s.symbol);
-    if (stockNews && stockNews.title) {
+    if (stockNews && stockNews.title && stockNews.link) {
       const safeTitle = escapeHtml(stockNews.title);
-      newsPart = stockNews.link
-        ? ` | 📰 <a href="${stockNews.link}">${safeTitle} 🔗</a>`
-        : ` | 📰 ${safeTitle}`;
+      newsPart = ` | 📰 <a href="${stockNews.link}">${safeTitle} 🔗</a>`;
     }
 
     const line =
@@ -454,7 +506,7 @@ export default {
         const telegram = await sendTelegramMessages(env, messages);
         return Response.json({
           status: "ok",
-          version: "v11-inline-tags-only",
+          version: "v12-google-news-links",
           source,
           count: gainers.length,
           newsAttached,
@@ -468,7 +520,7 @@ export default {
 
     return Response.json({
       status: "ok",
-      version: "v11-inline-tags-only",
+      version: "v12-google-news-links",
       defaultIndex: DEFAULT_INDEX,
       defaultLimit: DEFAULT_LIMIT,
       usage: "/send-now"
