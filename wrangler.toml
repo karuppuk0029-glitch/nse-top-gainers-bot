@@ -6,6 +6,5 @@ compatibility_date = "2026-12-01"
 crons = ["* 3-10 * * 1-5"]
 
 [[kv_namespaces]]
-                    binding: "KV_BINDING",
-                    id: "4cf9f82d67ad427ab56e8a8cf1afa21c"
-                 
+binding = "MARKET_KV"
+id = "4cf9f82d67ad427ab56e8a8cf1afa21c"
