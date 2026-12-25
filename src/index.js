@@ -1,6 +1,6 @@
 const DEFAULT_INDEX = "NIFTY TOTAL MARKET";
-const DEFAULT_LIMIT = 50; // Sends Top 50 clean EQ gainers
-const CHUNK_SIZE = 15;    // 15 stocks per message (~2,400 chars) so HTML tags never get sliced mid-tag
+const DEFAULT_LIMIT = 50; // Sends Ranks 1 to 50 clean EQ gainers
+const CHUNK_SIZE = 15;    // 15 stocks per message (~2,300 chars) so HTML never truncates at byte 4096
 const HIGH_VOL_THRESHOLD = 500000; // 5 Lakh shares = High Volume (🟢), below = Low Volume (🔴)
 
 const BLOCKED_SERIES = new Set([
@@ -82,7 +82,7 @@ function extractCookies(response) {
     .join("; ");
 }
 
-// Primary Source: NSE equity-stockIndices (750 stocks -> Top 50 clean EQ gainers + real volume)
+// Primary Source: NSE equity-stockIndices (750 stocks -> Ranks 1 to 50 clean EQ gainers + real volume)
 async function fetchFromNSEIndices(maxCount, indexName = DEFAULT_INDEX) {
   const warmUrl = new URL("/market-data/live-equity-market", `https://${NSE_HOST}`).toString();
   const warmRes = await fetch(warmUrl, {
@@ -126,15 +126,14 @@ async function fetchFromNSEIndices(maxCount, indexName = DEFAULT_INDEX) {
     .slice(0, maxCount);
 }
 
-// Fallback Source: Yahoo Finance India Top Gainers (Requests 250 with POST screener fallback to guarantee 50+ clean .NS EQ stocks)
+// Fallback Source: Yahoo Finance India Top Gainers (Combines day_gainers_in + NSI POST screener to guarantee 1 to 50)
 async function fetchFromYahooIndia(maxCount) {
-  const fetchCount = 250;
   const yahooUrl = new URL("/v1/finance/screener/predefined/saved", `https://${YAHOO_HOST}`);
   yahooUrl.searchParams.set("formatted", "false");
   yahooUrl.searchParams.set("lang", "en-IN");
   yahooUrl.searchParams.set("region", "IN");
   yahooUrl.searchParams.set("scrIds", "day_gainers_in");
-  yahooUrl.searchParams.set("count", String(fetchCount));
+  yahooUrl.searchParams.set("count", "250");
 
   const res = await fetch(yahooUrl.toString(), {
     headers: {
@@ -148,7 +147,7 @@ async function fetchFromYahooIndia(maxCount) {
   const json = await res.json();
   let quotes = json?.finance?.result?.[0]?.quotes || [];
 
-  // If predefined screener caps at ~30-50 raw quotes, run a custom NSE equity screener query for 100+ gainers
+  // Query Yahoo's NSE (NSI) equity screener directly to guarantee 50+ gainers when day_gainers_in caps at 30
   if (quotes.length < maxCount + 25) {
     try {
       const customUrl = new URL("/v1/finance/screener", `https://${YAHOO_HOST}`);
@@ -279,8 +278,10 @@ function buildMessages(gainers, prevStateMap = {}, label = DEFAULT_INDEX, chunkS
   for (let i = 0; i < gainers.length; i += chunkSize) {
     const chunk = gainers.slice(i, i + chunkSize);
     const page = Math.floor(i / chunkSize) + 1;
+    const startRank = i + 1;
+    const endRank = i + chunk.length;
 
-    let text = `🟢 <b>NSE Clean EQ Top ${gainers.length} Gainers [${escapeHtml(label)}] (${page}/${totalPages})</b> • ${timeIst} IST\n\n`;
+    let text = `🟢 <b>NSE Top 1–${gainers.length} Gainers (#${startRank}–#${endRank}) [${escapeHtml(label)}] (${page}/${totalPages})</b> • ${timeIst} IST\n\n`;
 
     chunk.forEach((s, idx) => {
       const rank = i + idx + 1;
@@ -300,10 +301,9 @@ function buildMessages(gainers, prevStateMap = {}, label = DEFAULT_INDEX, chunkS
         `   Prev: ₹${prevClose} | H: ₹${high} | L: ₹${low}\n` +
         `   Vol: <b>${analysis.vol.toLocaleString("en-IN")}</b> (${analysis.volBadge}) | ${analysis.flowStatus}\n`;
 
-      // Never slice mid-HTML tag: flush message cleanly before exceeding 3,900 chars
-      if (text.length + block.length > 3900) {
+      if (text.length + block.length > 3800) {
         messages.push(text);
-        text = `🟢 <b>NSE Clean EQ Top ${gainers.length} Gainers (cont.)</b> • ${timeIst} IST\n\n` + block;
+        text = `🟢 <b>NSE Top 1–${gainers.length} Gainers (cont.)</b> • ${timeIst} IST\n\n` + block;
       } else {
         text += block;
       }
@@ -359,7 +359,7 @@ export default {
         }
 
         const telegram = await sendTelegramMessages(env, messages);
-        return Response.json({ status: "ok", source, count: gainers.length, parts: messages.length, telegram });
+        return Response.json({ status: "ok", version: "v4-ranks-1-to-50", source, count: gainers.length, parts: messages.length, telegram });
       } catch (err) {
         return Response.json({ status: "error", error: String(err) }, { status: 500 });
       }
@@ -367,6 +367,7 @@ export default {
 
     return Response.json({
       status: "ok",
+      version: "v4-ranks-1-to-50",
       defaultIndex: DEFAULT_INDEX,
       defaultLimit: DEFAULT_LIMIT,
       usage: "/send-now?limit=50"
