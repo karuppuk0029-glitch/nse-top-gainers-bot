@@ -1,5 +1,6 @@
 const DEFAULT_INDEX = "NIFTY TOTAL MARKET";
-const DEFAULT_LIMIT = 50; // Sends Top 50 clean EQ gainers (2 messages of 25 stocks)
+const DEFAULT_LIMIT = 50; // Sends Top 50 clean EQ gainers
+const CHUNK_SIZE = 15;    // 15 stocks per message (~2,400 chars) so HTML tags never get sliced mid-tag
 const HIGH_VOL_THRESHOLD = 500000; // 5 Lakh shares = High Volume (🟢), below = Low Volume (🔴)
 
 const BLOCKED_SERIES = new Set([
@@ -24,6 +25,13 @@ const BROWSER_HEADERS = {
   "Sec-Fetch-Site": "same-origin",
   "Referer": `https://${NSE_HOST}/market-data/live-equity-market`
 };
+
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
 
 function parseCleanNumber(val) {
   if (val === null || val === undefined) return 0;
@@ -118,9 +126,9 @@ async function fetchFromNSEIndices(maxCount, indexName = DEFAULT_INDEX) {
     .slice(0, maxCount);
 }
 
-// Fallback Source: Yahoo Finance India Top Gainers (Requests 120 to guarantee Top 50 clean .NS EQ stocks)
+// Fallback Source: Yahoo Finance India Top Gainers (Requests 250 with POST screener fallback to guarantee 50+ clean .NS EQ stocks)
 async function fetchFromYahooIndia(maxCount) {
-  const fetchCount = Math.min(maxCount + 70, 200);
+  const fetchCount = 250;
   const yahooUrl = new URL("/v1/finance/screener/predefined/saved", `https://${YAHOO_HOST}`);
   yahooUrl.searchParams.set("formatted", "false");
   yahooUrl.searchParams.set("lang", "en-IN");
@@ -138,7 +146,51 @@ async function fetchFromYahooIndia(maxCount) {
   if (!res.ok) throw new Error(`Yahoo fallback HTTP ${res.status}`);
 
   const json = await res.json();
-  const quotes = json?.finance?.result?.[0]?.quotes || [];
+  let quotes = json?.finance?.result?.[0]?.quotes || [];
+
+  // If predefined screener caps at ~30-50 raw quotes, run a custom NSE equity screener query for 100+ gainers
+  if (quotes.length < maxCount + 25) {
+    try {
+      const customUrl = new URL("/v1/finance/screener", `https://${YAHOO_HOST}`);
+      customUrl.searchParams.set("formatted", "false");
+      customUrl.searchParams.set("lang", "en-IN");
+      customUrl.searchParams.set("region", "IN");
+
+      const customRes = await fetch(customUrl.toString(), {
+        method: "POST",
+        headers: {
+          "User-Agent": BROWSER_HEADERS["User-Agent"],
+          "Content-Type": "application/json",
+          "Accept": "application/json"
+        },
+        body: JSON.stringify({
+          size: 150,
+          offset: 0,
+          sortField: "percentchange",
+          sortType: "DESC",
+          quoteType: "EQUITY",
+          query: {
+            operator: "AND",
+            operands: [
+              { operator: "eq", operands: ["region", "in"] },
+              { operator: "eq", operands: ["exchange", "NSI"] },
+              { operator: "gt", operands: ["percentchange", 0] }
+            ]
+          }
+        })
+      });
+
+      if (customRes.ok) {
+        const customJson = await customRes.json();
+        const customQuotes = customJson?.finance?.result?.[0]?.quotes || [];
+        if (customQuotes.length > quotes.length) {
+          quotes = customQuotes;
+        }
+      }
+    } catch (e) {
+      console.warn("Custom Yahoo screener fallback skipped:", e.message);
+    }
+  }
 
   return quotes
     .filter((q) => String(q?.symbol || "").endsWith(".NS"))
@@ -210,7 +262,7 @@ function analyzeVolumeAndFlow(stock, prevSnap) {
   return { vol, volBadge, flowStatus, ltp };
 }
 
-function buildMessages(gainers, prevStateMap = {}, label = DEFAULT_INDEX, chunkSize = 25) {
+function buildMessages(gainers, prevStateMap = {}, label = DEFAULT_INDEX, chunkSize = CHUNK_SIZE) {
   const timeIst = new Date().toLocaleString("en-IN", {
     timeZone: "Asia/Kolkata",
     hour: "2-digit",
@@ -228,10 +280,11 @@ function buildMessages(gainers, prevStateMap = {}, label = DEFAULT_INDEX, chunkS
     const chunk = gainers.slice(i, i + chunkSize);
     const page = Math.floor(i / chunkSize) + 1;
 
-    let text = `🟢 <b>NSE Clean EQ Top ${gainers.length} Gainers [${label}] (${page}/${totalPages})</b> • ${timeIst} IST\n\n`;
+    let text = `🟢 <b>NSE Clean EQ Top ${gainers.length} Gainers [${escapeHtml(label)}] (${page}/${totalPages})</b> • ${timeIst} IST\n\n`;
 
     chunk.forEach((s, idx) => {
       const rank = i + idx + 1;
+      const sym = escapeHtml(s.symbol);
       const ltp = parseCleanNumber(s.ltp).toFixed(2);
       const pct = parseCleanNumber(s.perChange).toFixed(2);
       const prevClose = parseCleanNumber(s.prev_price).toFixed(2);
@@ -242,12 +295,23 @@ function buildMessages(gainers, prevStateMap = {}, label = DEFAULT_INDEX, chunkS
       const analysis = analyzeVolumeAndFlow(s, prevStateMap[s.symbol]);
       nextStateMap[s.symbol] = { vol: analysis.vol, ltp: analysis.ltp };
 
-      text += `${rank}. <b>${s.symbol}</b> | <b>₹${ltp}</b> (+₹${netChange} / <b>+${pct}%</b>)\n`;
-      text += `   Prev: ₹${prevClose} | H: ₹${high} | L: ₹${low}\n`;
-      text += `   Vol: <b>${analysis.vol.toLocaleString("en-IN")}</b> (${analysis.volBadge}) | ${analysis.flowStatus}\n`;
+      const block =
+        `${rank}. <b>${sym}</b> | <b>₹${ltp}</b> (+₹${netChange} / <b>+${pct}%</b>)\n` +
+        `   Prev: ₹${prevClose} | H: ₹${high} | L: ₹${low}\n` +
+        `   Vol: <b>${analysis.vol.toLocaleString("en-IN")}</b> (${analysis.volBadge}) | ${analysis.flowStatus}\n`;
+
+      // Never slice mid-HTML tag: flush message cleanly before exceeding 3,900 chars
+      if (text.length + block.length > 3900) {
+        messages.push(text);
+        text = `🟢 <b>NSE Clean EQ Top ${gainers.length} Gainers (cont.)</b> • ${timeIst} IST\n\n` + block;
+      } else {
+        text += block;
+      }
     });
 
-    messages.push(text.slice(0, 4096));
+    if (text.trim()) {
+      messages.push(text);
+    }
   }
 
   return { messages, nextStateMap };
@@ -288,7 +352,7 @@ export default {
         }
 
         const prevStateMap = env.MARKET_KV ? (await env.MARKET_KV.get("prev_snap", "json")) || {} : {};
-        const { messages, nextStateMap } = buildMessages(gainers, prevStateMap, source, 25);
+        const { messages, nextStateMap } = buildMessages(gainers, prevStateMap, source, CHUNK_SIZE);
 
         if (env.MARKET_KV) {
           await env.MARKET_KV.put("prev_snap", JSON.stringify(nextStateMap));
@@ -318,7 +382,7 @@ export default {
           const { source, gainers } = await fetchTopGainers(DEFAULT_LIMIT, DEFAULT_INDEX);
           if (gainers.length) {
             const prevStateMap = env.MARKET_KV ? (await env.MARKET_KV.get("prev_snap", "json")) || {} : {};
-            const { messages, nextStateMap } = buildMessages(gainers, prevStateMap, source, 25);
+            const { messages, nextStateMap } = buildMessages(gainers, prevStateMap, source, CHUNK_SIZE);
 
             if (env.MARKET_KV) {
               await env.MARKET_KV.put("prev_snap", JSON.stringify(nextStateMap));
