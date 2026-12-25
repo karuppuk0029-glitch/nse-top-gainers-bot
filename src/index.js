@@ -7,6 +7,10 @@ const BLOCKED_SERIES = new Set([
   "P1", "P2", "RR", "SM", "ST", "SZ", "W1", "Y1"
 ]);
 
+const NSE_HOST = "www.nseindia.com";
+const YAHOO_HOST = "query1.finance.yahoo.com";
+const TG_HOST = "api.telegram.org";
+
 const BROWSER_HEADERS = {
   "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
   "Accept": "application/json, text/plain, */*",
@@ -17,7 +21,7 @@ const BROWSER_HEADERS = {
   "Sec-Fetch-Dest": "empty",
   "Sec-Fetch-Mode": "cors",
   "Sec-Fetch-Site": "same-origin",
-  "Referer": "https://nseindia.com"
+  "Referer": `https://${NSE_HOST}/market-data/top-gainers-losers`
 };
 
 function isAllowedEquity(item) {
@@ -63,7 +67,8 @@ function extractCookies(response) {
 
 // Primary Source: NSE Direct API with full cookie handshake
 async function fetchFromNSE(maxCount, bucket) {
-  const warmRes = await fetch("https://nseindia.com", {
+  const warmUrl = new URL("/market-data/top-gainers-losers", `https://${NSE_HOST}`).toString();
+  const warmRes = await fetch(warmUrl, {
     headers: {
       ...BROWSER_HEADERS,
       "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -76,8 +81,10 @@ async function fetchFromNSE(maxCount, bucket) {
   const cookieHeader = extractCookies(warmRes);
   if (!cookieHeader) throw new Error("NSE did not issue session cookies");
 
-  const apiUrl = "https://nseindia.com";
-  const res = await fetch(apiUrl, {
+  const apiUrl = new URL("/api/live-analysis-variations", `https://${NSE_HOST}`);
+  apiUrl.searchParams.set("index", "gainers");
+
+  const res = await fetch(apiUrl.toString(), {
     headers: { ...BROWSER_HEADERS, Cookie: cookieHeader }
   });
 
@@ -104,8 +111,15 @@ async function fetchFromNSE(maxCount, bucket) {
 
 // Fallback Source: Yahoo Finance India Top Gainers (Never 403s on Cloudflare, returns up to 100+ NSE stocks)
 async function fetchFromYahooIndia(maxCount) {
-  const url = `https://yahoo.com{Math.min(maxCount + 30, 150)}`;
-  const res = await fetch(url, {
+  const fetchCount = Math.min(maxCount + 30, 150);
+  const yahooUrl = new URL("/v1/finance/screener/predefined/saved", `https://${YAHOO_HOST}`);
+  yahooUrl.searchParams.set("formatted", "false");
+  yahooUrl.searchParams.set("lang", "en-IN");
+  yahooUrl.searchParams.set("region", "IN");
+  yahooUrl.searchParams.set("scrIds", "day_gainers_in");
+  yahooUrl.searchParams.set("count", String(fetchCount));
+
+  const res = await fetch(yahooUrl.toString(), {
     headers: {
       "User-Agent": BROWSER_HEADERS["User-Agent"],
       "Accept": "application/json"
@@ -146,7 +160,7 @@ async function fetchTopGainers(maxCount = 50, bucket = BUCKET_KEY) {
   }
 
   const fallbackList = await fetchFromYahooIndia(maxCount);
-  return { source: "NSE via Fallback Feed", gainers: fallbackList };
+  return { source: "NSE via Yahoo Feed", gainers: fallbackList };
 }
 
 function analyzeVolumeAndFlow(stock, prevSnap) {
@@ -231,11 +245,11 @@ function buildMessages(gainers, prevStateMap = {}, label = BUCKET_KEY, chunkSize
 }
 
 async function sendTelegramMessages(env, messages) {
-  const url = `https://telegram.org{env.TELEGRAM_BOT_TOKEN}/sendMessage`;
+  const tgUrl = new URL(`/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, `https://${TG_HOST}`).toString();
   const results = [];
 
   for (const text of messages) {
-    const res = await fetch(url, {
+    const res = await fetch(tgUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -266,7 +280,8 @@ export default {
 
         const prevStateMap = env.MARKET_KV ? (await env.MARKET_KV.get("prev_snap", "json")) || {} : {};
         const { messages, nextStateMap } = buildMessages(gainers, prevStateMap, source, 25);
-                if (env.MARKET_KV) {
+
+        if (env.MARKET_KV) {
           await env.MARKET_KV.put("prev_snap", JSON.stringify(nextStateMap));
         }
 
