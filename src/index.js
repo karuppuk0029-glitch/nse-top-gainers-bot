@@ -1,6 +1,6 @@
 const DEFAULT_INDEX = "NIFTY TOTAL MARKET";
-const DEFAULT_LIMIT = 30; // Sends Ranks 1 to 30 in a SINGLE Telegram message
-const HIGH_VOL_THRESHOLD = 500000; // 5 Lakh shares = High Volume (🟢), below = Low Volume (🔴)
+const DEFAULT_LIMIT = 30; // Single-batch Top 30 clean EQ gainers
+const HIGH_VOL_THRESHOLD = 500000; // 5 Lakh shares = High Volume (🟢)
 
 const BLOCKED_SERIES = new Set([
   "BE", "BL", "BT", "BZ", "GC", "IL", "IQ", "IT",
@@ -88,7 +88,7 @@ function extractCookies(response) {
     .join("; ");
 }
 
-// Primary Source: NSE equity-stockIndices (750 stocks -> Top 30 clean EQ gainers + real volume)
+// Primary Source: NSE equity-stockIndices (750 stocks -> Top 30 clean EQ gainers + 52W/200DMA data)
 async function fetchFromNSEIndices(maxCount, indexName = DEFAULT_INDEX) {
   const warmUrl = new URL("/market-data/live-equity-market", `https://${NSE_HOST}`).toString();
   const warmRes = await fetch(warmUrl, {
@@ -126,13 +126,18 @@ async function fetchFromNSEIndices(maxCount, indexName = DEFAULT_INDEX) {
       open_price: parseCleanNumber(item.open || item.lastPrice),
       high_price: parseCleanNumber(item.dayHigh || item.lastPrice),
       low_price: parseCleanNumber(item.dayLow || item.lastPrice),
-      trade_quantity: parseCleanNumber(item.totalTradedVolume)
+      trade_quantity: parseCleanNumber(item.totalTradedVolume),
+      yearHigh: parseCleanNumber(item.yearHigh),
+      yearLow: parseCleanNumber(item.yearLow),
+      perChange365d: parseCleanNumber(item.perChange365d),
+      trailingPE: 0,
+      marketCapCr: 0
     }))
     .sort((a, b) => b.perChange - a.perChange)
     .slice(0, maxCount);
 }
 
-// Fallback Source: Yahoo Finance India Top Gainers
+// Fallback Source: Yahoo Finance India Top Gainers (includes PE, Market Cap, 200DMA & 52W High/Low)
 async function fetchFromYahooIndia(maxCount) {
   const yahooUrl = new URL("/v1/finance/screener/predefined/saved", `https://${YAHOO_HOST}`);
   yahooUrl.searchParams.set("formatted", "false");
@@ -207,7 +212,12 @@ async function fetchFromYahooIndia(maxCount) {
       open_price: parseCleanNumber(q.regularMarketOpen || q.regularMarketPrice),
       high_price: parseCleanNumber(q.regularMarketDayHigh || q.regularMarketPrice),
       low_price: parseCleanNumber(q.regularMarketDayLow || q.regularMarketPrice),
-      trade_quantity: parseCleanNumber(q.regularMarketVolume)
+      trade_quantity: parseCleanNumber(q.regularMarketVolume),
+      yearHigh: parseCleanNumber(q.fiftyTwoWeekHigh),
+      yearLow: parseCleanNumber(q.fiftyTwoWeekLow),
+      twoHundredDayAvg: parseCleanNumber(q.twoHundredDayAverage),
+      trailingPE: parseCleanNumber(q.trailingPE),
+      marketCapCr: parseCleanNumber(q.marketCap) / 10000000
     }))
     .filter((item) => isAllowedEquity(item) && item.perChange > 0)
     .sort((a, b) => b.perChange - a.perChange)
@@ -228,8 +238,9 @@ async function fetchTopGainers(maxCount = DEFAULT_LIMIT, indexName = DEFAULT_IND
   return { source: "NSE via Yahoo Feed", gainers: fallbackList };
 }
 
-function analyzeVolumeAndFlow(stock, prevSnap) {
+function analyzeStock(stock, prevSnap) {
   const ltp = parseCleanNumber(stock.ltp);
+  const pct = parseCleanNumber(stock.perChange);
   const open = parseCleanNumber(stock.open_price || ltp);
   const high = parseCleanNumber(stock.high_price || ltp);
   const low = parseCleanNumber(stock.low_price || ltp);
@@ -242,6 +253,7 @@ function analyzeVolumeAndFlow(stock, prevSnap) {
   const buyRatio = range > 0 ? (ltp - low) / range : (ltp >= open ? 0.75 : 0.25);
   const buyVol = Math.round(vol * buyRatio);
   const sellVol = Math.max(0, vol - buyVol);
+  const isBuyDominant = buyVol >= sellVol;
 
   let flowStatus = "";
   if (prevSnap && prevSnap.vol > 0) {
@@ -253,16 +265,49 @@ function analyzeVolumeAndFlow(stock, prevSnap) {
     } else if (!priceUp && deltaVol > 0) {
       flowStatus = `Sell▲🔴(+${formatIndianVol(deltaVol)}) Buy▼🔴`;
     } else {
-      flowStatus = buyVol >= sellVol ? "Buy▲🟢 Sell▼🔴" : "Sell▲🔴 Buy▼🔴";
+      flowStatus = isBuyDominant ? "Buy▲🟢 Sell▼🔴" : "Sell▲🔴 Buy▼🔴";
     }
   } else {
-    flowStatus = buyVol >= sellVol ? "Buy▲🟢 Sell▼🔴" : "Sell▲🔴 Buy▼🔴";
+    flowStatus = isBuyDominant ? "Buy▲🟢 Sell▼🔴" : "Sell▲🔴 Buy▼🔴";
   }
 
-  return { vol, volBadge, flowStatus, ltp };
+  // 1. Intraday Suitability Filter:
+  // ₹100-₹1,500 price + High Vol (>=5L) + Buy-dominant close (>=60%) + +5% to +16% gain
+  const isIntradayPick =
+    ltp >= 100 &&
+    ltp <= 1500 &&
+    isHighVol &&
+    buyRatio >= 0.60 &&
+    pct >= 5.0 &&
+    pct <= 16.0;
+
+  // 2. Long-Term Investment Quality Filter:
+  // Price >= ₹100 + Institutional Vol (>=5L) + Trading in upper 52W trend (above 200DMA or >=75% of 52W High)
+  // + Healthy valuation/scale (when PE/MCap available: MCap >= ₹1,000 Cr & reasonable PE 5-55)
+  const yearHigh = parseCleanNumber(stock.yearHigh);
+  const twoHundredDMA = parseCleanNumber(stock.twoHundredDayAvg);
+  const pe = parseCleanNumber(stock.trailingPE);
+  const mcapCr = parseCleanNumber(stock.marketCapCr);
+
+  const aboveLongTrend =
+    (twoHundredDMA > 0 && ltp > twoHundredDMA) ||
+    (yearHigh > 0 && ltp >= yearHigh * 0.75) ||
+    parseCleanNumber(stock.perChange365d) > 10;
+
+  const healthyFundamentals =
+    (mcapCr === 0 || mcapCr >= 1000) &&
+    (pe === 0 || (pe >= 5 && pe <= 55));
+
+  const isLongTermPick =
+    ltp >= 100 &&
+    isHighVol &&
+    aboveLongTrend &&
+    healthyFundamentals;
+
+  return { vol, volBadge, flowStatus, ltp, isIntradayPick, isLongTermPick };
 }
 
-// Single-batch builder: fits all 30 stocks (~3,300 chars) cleanly inside 1 Telegram message
+// Single-batch builder: fits all 30 stocks + 🎯 INTRADAY & 🏛️ LONG-TERM tags inside 1 Telegram message
 function buildSingleMessage(gainers, prevStateMap = {}, label = DEFAULT_INDEX) {
   const timeIst = new Date().toLocaleString("en-IN", {
     timeZone: "Asia/Kolkata",
@@ -274,7 +319,9 @@ function buildSingleMessage(gainers, prevStateMap = {}, label = DEFAULT_INDEX) {
   });
 
   const nextStateMap = {};
-  let text = `🟢 <b>NSE Top 1–${gainers.length} Gainers [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
+  const intradayPicks = [];
+  const longTermPicks = [];
+  let body = "";
 
   gainers.forEach((s, idx) => {
     const rank = idx + 1;
@@ -285,19 +332,46 @@ function buildSingleMessage(gainers, prevStateMap = {}, label = DEFAULT_INDEX) {
     const high = parseCleanNumber(s.high_price || s.ltp).toFixed(2);
     const low = parseCleanNumber(s.low_price || s.ltp).toFixed(2);
 
-    const analysis = analyzeVolumeAndFlow(s, prevStateMap[s.symbol]);
+    const analysis = analyzeStock(s, prevStateMap[s.symbol]);
     nextStateMap[s.symbol] = { vol: analysis.vol, ltp: analysis.ltp };
 
+    let pickTag = "";
+    if (analysis.isIntradayPick && analysis.isLongTermPick) {
+      pickTag = " ⭐<b>INTRA+LONG</b>";
+    } else if (analysis.isIntradayPick) {
+      pickTag = " ⭐<b>INTRADAY</b>";
+    } else if (analysis.isLongTermPick) {
+      pickTag = " 🏛️<b>LONG</b>";
+    }
+
+    if (analysis.isIntradayPick) {
+      intradayPicks.push(`#${rank} <b>${sym}</b> (₹${ltp})`);
+    }
+    if (analysis.isLongTermPick) {
+      longTermPicks.push(`#${rank} <b>${sym}</b> (₹${ltp})`);
+    }
+
     const line =
-      `${rank}. <b>${sym}</b> ₹${ltp} (<b>+${pct}%</b>) | P:${prevClose} H:${high} L:${low}\n` +
+      `${rank}. <b>${sym}</b>${pickTag} ₹${ltp} (<b>+${pct}%</b>) | P:${prevClose} H:${high} L:${low}\n` +
       `   Vol:${formatIndianVol(analysis.vol)}${analysis.volBadge} | ${analysis.flowStatus}\n`;
 
-    if (text.length + line.length <= 4050) {
-      text += line;
+    if (body.length + line.length <= 3550) {
+      body += line;
     }
   });
 
-  return { messages: [text], nextStateMap };
+  const intraLine = intradayPicks.length
+    ? `🎯 <b>Intraday:</b> ${intradayPicks.slice(0, 3).join(", ")}\n`
+    : `🎯 <b>Intraday:</b> None\n`;
+
+  const longLine = longTermPicks.length
+    ? `🏛️ <b>Long Term:</b> ${longTermPicks.slice(0, 3).join(", ")}\n\n`
+    : `🏛️ <b>Long Term:</b> None\n\n`;
+
+  const header = `🟢 <b>NSE Top 1–${gainers.length} Gainers [${escapeHtml(label)}]</b> • ${timeIst} IST\n`;
+  const fullText = (header + intraLine + longLine + body).slice(0, 4090);
+
+  return { messages: [fullText], nextStateMap, intradayPicks, longTermPicks };
 }
 
 async function sendTelegramMessages(env, messages) {
@@ -335,14 +409,23 @@ export default {
         }
 
         const prevStateMap = env.MARKET_KV ? (await env.MARKET_KV.get("prev_snap", "json")) || {} : {};
-        const { messages, nextStateMap } = buildSingleMessage(gainers, prevStateMap, source);
+        const { messages, nextStateMap, intradayPicks, longTermPicks } = buildSingleMessage(gainers, prevStateMap, source);
 
         if (env.MARKET_KV) {
           await env.MARKET_KV.put("prev_snap", JSON.stringify(nextStateMap));
         }
 
         const telegram = await sendTelegramMessages(env, messages);
-        return Response.json({ status: "ok", version: "v5-single-batch-top30", source, count: gainers.length, parts: messages.length, telegram });
+        return Response.json({
+          status: "ok",
+          version: "v7-intraday-and-longterm",
+          source,
+          count: gainers.length,
+          intradayPicksCount: intradayPicks.length,
+          longTermPicksCount: longTermPicks.length,
+          parts: messages.length,
+          telegram
+        });
       } catch (err) {
         return Response.json({ status: "error", error: String(err) }, { status: 500 });
       }
@@ -350,7 +433,7 @@ export default {
 
     return Response.json({
       status: "ok",
-      version: "v5-single-batch-top30",
+      version: "v7-intraday-and-longterm",
       defaultIndex: DEFAULT_INDEX,
       defaultLimit: DEFAULT_LIMIT,
       usage: "/send-now"
