@@ -1,30 +1,32 @@
-// Change this to match your NSE website dropdown:
-// "NIFTY" | "NIFTYNEXT50" | "FOSec" | "SecGtr20" | "allSec"
 const BUCKET_KEY = "allSec";
 const HIGH_VOL_THRESHOLD = 500000; // 5 Lakh shares = High Volume (🟢), below = Low Volume (🔴)
 
-// Explicit list of blocked NSE series/suffixes
 const BLOCKED_SERIES = new Set([
   "BE", "BL", "BT", "BZ", "GC", "IL", "IQ", "IT",
   "N1", "N2", "N3", "N4", "N5", "N6", "N7", "N8", "N9", "NO",
   "P1", "P2", "RR", "SM", "ST", "SZ", "W1", "Y1"
 ]);
 
-const NSE_HEADERS = {
+const BROWSER_HEADERS = {
   "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
   "Accept": "application/json, text/plain, */*",
   "Accept-Language": "en-US,en;q=0.9",
-  "Referer": "https://www.nseindia.com/market-data/top-gainers-losers"
+  "Sec-Ch-Ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+  "Sec-Ch-Ua-Mobile": "?0",
+  "Sec-Ch-Ua-Platform": '"Windows"',
+  "Sec-Fetch-Dest": "empty",
+  "Sec-Fetch-Mode": "cors",
+  "Sec-Fetch-Site": "same-origin",
+  "Referer": "https://nseindia.com"
 };
 
 function isAllowedEquity(item) {
   const symbol = String(item?.symbol || "").trim().toUpperCase();
   if (!symbol) return false;
 
-  // Block suffixed symbols (-ST, -SM, -BE, -NO, -N3, -BZ, -RR) while keeping BAJAJ-AUTO
+  // Block suffixed symbols (-ST, -SM, -BE, -BL, -BT, -BZ, -RR, -NO, -N3, etc.) while keeping BAJAJ-AUTO
   if (/-(ST|SM|BE|BL|BT|BZ|RR|NO|N\d|P\d|W\d|Y\d)$/i.test(symbol)) return false;
 
-  // Allow only regular 'EQ' mainboard equity
   const series = String(item?.series || "EQ").trim().toUpperCase();
   if (BLOCKED_SERIES.has(series) || series !== "EQ") return false;
 
@@ -43,33 +45,108 @@ function isMarketOpenIST() {
   return totalMinutes >= (9 * 60 + 15) && totalMinutes <= (15 * 60 + 30);
 }
 
-async function fetchTopGainers(maxCount = 50, bucket = BUCKET_KEY) {
-  // 1. Get fresh NSE session cookie
-  const homeRes = await fetch("https://www.nseindia.com", { headers: NSE_HEADERS });
-  const rawCookies = homeRes.headers.get("set-cookie") || "";
-  const cookieHeader = rawCookies
-    .split(",")
+function extractCookies(response) {
+  if (typeof response.headers.getSetCookie === "function") {
+    return response.headers
+      .getSetCookie()
+      .map((c) => c.split(";")[0].trim())
+      .filter(Boolean)
+      .join("; ");
+  }
+  const raw = response.headers.get("set-cookie") || "";
+  return raw
+    .split(/,(?=\s*[a-zA-Z0-9_-]+=)/)
     .map((c) => c.split(";")[0].trim())
     .filter(Boolean)
     .join("; ");
+}
 
-  // 2. Fetch NSE Live Top Gainers
-  const apiUrl = "https://www.nseindia.com/api/live-analysis-variations?index=gainers";
-  const res = await fetch(apiUrl, {
-    headers: { ...NSE_HEADERS, Cookie: cookieHeader }
+// Primary Source: NSE Direct API with full cookie handshake
+async function fetchFromNSE(maxCount, bucket) {
+  const warmRes = await fetch("https://nseindia.com", {
+    headers: {
+      ...BROWSER_HEADERS,
+      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Sec-Fetch-Dest": "document",
+      "Sec-Fetch-Mode": "navigate",
+      "Sec-Fetch-Site": "none"
+    }
   });
 
-  if (!res.ok) {
-    throw new Error(`NSE API error: ${res.status}`);
-  }
+  const cookieHeader = extractCookies(warmRes);
+  if (!cookieHeader) throw new Error("NSE did not issue session cookies");
+
+  const apiUrl = "https://nseindia.com";
+  const res = await fetch(apiUrl, {
+    headers: { ...BROWSER_HEADERS, Cookie: cookieHeader }
+  });
+
+  if (!res.ok) throw new Error(`NSE 403/HTTP ${res.status}`);
 
   const json = await res.json();
   const list = json?.[bucket]?.data || [];
 
   return list
     .filter((item) => isAllowedEquity(item) && Number(item.perChange) > 0)
-    .sort((a, b) => Number(b.perChange) - Number(a.perChange))
+    .map((item) => ({
+      symbol: item.symbol,
+      ltp: Number(item.ltp || 0),
+      perChange: Number(item.perChange || 0),
+      prev_price: Number(item.prev_price || 0),
+      open_price: Number(item.open_price || item.ltp || 0),
+      high_price: Number(item.high_price || item.ltp || 0),
+      low_price: Number(item.low_price || item.ltp || 0),
+      trade_quantity: Number(item.trade_quantity || item.totalTradedVolume || 0)
+    }))
+    .sort((a, b) => b.perChange - a.perChange)
     .slice(0, maxCount);
+}
+
+// Fallback Source: Yahoo Finance India Top Gainers (Never 403s on Cloudflare, returns up to 100+ NSE stocks)
+async function fetchFromYahooIndia(maxCount) {
+  const url = `https://yahoo.com{Math.min(maxCount + 30, 150)}`;
+  const res = await fetch(url, {
+    headers: {
+      "User-Agent": BROWSER_HEADERS["User-Agent"],
+      "Accept": "application/json"
+    }
+  });
+
+  if (!res.ok) throw new Error(`Yahoo fallback HTTP ${res.status}`);
+
+  const json = await res.json();
+  const quotes = json?.finance?.result?.[0]?.quotes || [];
+
+  return quotes
+    .filter((q) => String(q?.symbol || "").endsWith(".NS"))
+    .map((q) => ({
+      symbol: q.symbol.replace(/\.NS$/i, ""),
+      series: "EQ",
+      ltp: Number(q.regularMarketPrice || 0),
+      perChange: Number(q.regularMarketChangePercent || 0),
+      prev_price: Number(q.regularMarketPreviousClose || 0),
+      open_price: Number(q.regularMarketOpen || q.regularMarketPrice || 0),
+      high_price: Number(q.regularMarketDayHigh || q.regularMarketPrice || 0),
+      low_price: Number(q.regularMarketDayLow || q.regularMarketPrice || 0),
+      trade_quantity: Number(q.regularMarketVolume || 0)
+    }))
+    .filter((item) => isAllowedEquity(item) && item.perChange > 0)
+    .sort((a, b) => b.perChange - a.perChange)
+    .slice(0, maxCount);
+}
+
+async function fetchTopGainers(maxCount = 50, bucket = BUCKET_KEY) {
+  try {
+    const nseList = await fetchFromNSE(maxCount, bucket);
+    if (nseList.length > 0) {
+      return { source: "NSE Direct", gainers: nseList };
+    }
+  } catch (err) {
+    console.warn("Primary NSE blocked/failed, switching to fallback:", err.message);
+  }
+
+  const fallbackList = await fetchFromYahooIndia(maxCount);
+  return { source: "NSE via Fallback Feed", gainers: fallbackList };
 }
 
 function analyzeVolumeAndFlow(stock, prevSnap) {
@@ -77,19 +154,16 @@ function analyzeVolumeAndFlow(stock, prevSnap) {
   const open = Number(stock.open_price || ltp);
   const high = Number(stock.high_price || ltp);
   const low = Number(stock.low_price || ltp);
-  const vol = Number(stock.trade_quantity || stock.totalTradedVolume || 0);
+  const vol = Number(stock.trade_quantity || 0);
 
-  // 1. High vs Low Volume Badge
   const isHighVol = vol >= HIGH_VOL_THRESHOLD;
   const volBadge = isHighVol ? "🟢 High Vol" : "🔴 Low Vol";
 
-  // 2. Estimate Buy vs Sell split from intraday price position (Close Location Value)
   const range = high - low;
   const buyRatio = range > 0 ? (ltp - low) / range : (ltp >= open ? 0.75 : 0.25);
   const buyVol = Math.round(vol * buyRatio);
   const sellVol = Math.max(0, vol - buyVol);
 
-  // 3. Compare with previous 1-minute snapshot (if MARKET_KV is bound)
   let flowStatus = "";
   if (prevSnap) {
     const deltaVol = Math.max(0, vol - prevSnap.vol);
@@ -103,7 +177,6 @@ function analyzeVolumeAndFlow(stock, prevSnap) {
       flowStatus = buyVol >= sellVol ? "Buy ▲ 🟢 | Sell ▼ 🔴" : "Sell ▲ 🔴 | Buy ▼ 🔴";
     }
   } else {
-    // First run or no KV bound: show intraday Buy vs Sell dominance
     if (buyVol >= sellVol) {
       flowStatus = `Buy ▲ 🟢 (${Math.round(buyRatio * 100)}%) | Sell ▼ 🔴 (${Math.round((1 - buyRatio) * 100)}%)`;
     } else {
@@ -114,7 +187,7 @@ function analyzeVolumeAndFlow(stock, prevSnap) {
   return { vol, volBadge, flowStatus, ltp };
 }
 
-function buildMessages(gainers, prevStateMap = {}, bucket = BUCKET_KEY, chunkSize = 25) {
+function buildMessages(gainers, prevStateMap = {}, label = BUCKET_KEY, chunkSize = 25) {
   const timeIst = new Date().toLocaleString("en-IN", {
     timeZone: "Asia/Kolkata",
     hour: "2-digit",
@@ -132,7 +205,7 @@ function buildMessages(gainers, prevStateMap = {}, bucket = BUCKET_KEY, chunkSiz
     const chunk = gainers.slice(i, i + chunkSize);
     const page = Math.floor(i / chunkSize) + 1;
 
-    let text = `🟢 <b>NSE Clean EQ Top Gainers [${bucket}] (${page}/${totalPages})</b> • ${timeIst} IST\n\n`;
+    let text = `🟢 <b>NSE Clean EQ Top Gainers [${label}] (${page}/${totalPages})</b> • ${timeIst} IST\n\n`;
 
     chunk.forEach((s, idx) => {
       const rank = i + idx + 1;
@@ -158,7 +231,7 @@ function buildMessages(gainers, prevStateMap = {}, bucket = BUCKET_KEY, chunkSiz
 }
 
 async function sendTelegramMessages(env, messages) {
-  const url = `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`;
+  const url = `https://telegram.org{env.TELEGRAM_BOT_TOKEN}/sendMessage`;
   const results = [];
 
   for (const text of messages) {
@@ -179,53 +252,49 @@ async function sendTelegramMessages(env, messages) {
 }
 
 export default {
-  // Manual HTTP test endpoint: /send-now?bucket=allSec&limit=50
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/send-now") {
       try {
         const bucket = url.searchParams.get("bucket") || BUCKET_KEY;
-        const limit = Math.min(Number(url.searchParams.get("limit") || 50), 200);
-        const gainers = await fetchTopGainers(limit, bucket);
+        const limit = Math.min(Number(url.searchParams.get("limit") || 50), 100);
+        const { source, gainers } = await fetchTopGainers(limit, bucket);
+
         if (!gainers.length) {
-          return Response.json({ status: "empty", bucket, message: "No clean EQ gainers returned" });
+          return Response.json({ status: "empty", source, message: "No clean EQ gainers returned" });
         }
 
         const prevStateMap = env.MARKET_KV ? (await env.MARKET_KV.get("prev_snap", "json")) || {} : {};
-        const { messages, nextStateMap } = buildMessages(gainers, prevStateMap, bucket, 25);
-        if (env.MARKET_KV) {
+        const { messages, nextStateMap } = buildMessages(gainers, prevStateMap, source, 25);
+                if (env.MARKET_KV) {
           await env.MARKET_KV.put("prev_snap", JSON.stringify(nextStateMap));
         }
 
         const telegram = await sendTelegramMessages(env, messages);
-        return Response.json({ status: "ok", bucket, count: gainers.length, telegram });
+        return Response.json({ status: "ok", source, count: gainers.length, telegram });
       } catch (err) {
         return Response.json({ status: "error", error: String(err) }, { status: 500 });
       }
     }
 
-    return Response.json({
-      status: "ok",
-      defaultBucket: BUCKET_KEY,
-      marketOpenIST: isMarketOpenIST(),
-      usage: "/send-now?bucket=allSec&limit=50"
-    });
+    return Response.json({ status: "ok", usage: "/send-now?bucket=allSec&limit=50" });
   },
 
-  // Automatic 1-Minute Cron Trigger
   async scheduled(event, env, ctx) {
     if (!isMarketOpenIST()) return;
 
     ctx.waitUntil(
       (async () => {
         try {
-          const gainers = await fetchTopGainers(50, BUCKET_KEY);
+          const { source, gainers } = await fetchTopGainers(50, BUCKET_KEY);
           if (gainers.length) {
             const prevStateMap = env.MARKET_KV ? (await env.MARKET_KV.get("prev_snap", "json")) || {} : {};
-            const { messages, nextStateMap } = buildMessages(gainers, prevStateMap, BUCKET_KEY, 25);
+            const { messages, nextStateMap } = buildMessages(gainers, prevStateMap, source, 25);
+
             if (env.MARKET_KV) {
               await env.MARKET_KV.put("prev_snap", JSON.stringify(nextStateMap));
             }
+
             await sendTelegramMessages(env, messages);
           }
         } catch (err) {
