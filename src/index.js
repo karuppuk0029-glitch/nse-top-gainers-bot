@@ -1,4 +1,5 @@
 const DEFAULT_INDEX = "NIFTY TOTAL MARKET";
+const DEFAULT_LIMIT = 50; // Sends Top 50 clean EQ gainers (2 messages of 25 stocks)
 const HIGH_VOL_THRESHOLD = 500000; // 5 Lakh shares = High Volume (🟢), below = Low Volume (🔴)
 
 const BLOCKED_SERIES = new Set([
@@ -73,7 +74,7 @@ function extractCookies(response) {
     .join("; ");
 }
 
-// Primary Source: NSE equity-stockIndices (Returns up to 750 stocks in 1 call -> 100+ gainers + real volume)
+// Primary Source: NSE equity-stockIndices (750 stocks -> Top 50 clean EQ gainers + real volume)
 async function fetchFromNSEIndices(maxCount, indexName = DEFAULT_INDEX) {
   const warmUrl = new URL("/market-data/live-equity-market", `https://${NSE_HOST}`).toString();
   const warmRes = await fetch(warmUrl, {
@@ -117,9 +118,9 @@ async function fetchFromNSEIndices(maxCount, indexName = DEFAULT_INDEX) {
     .slice(0, maxCount);
 }
 
-// Fallback Source: Yahoo Finance India Top Gainers (Returns up to 100+ .NS stocks with real volumes)
+// Fallback Source: Yahoo Finance India Top Gainers (Requests 120 to guarantee Top 50 clean .NS EQ stocks)
 async function fetchFromYahooIndia(maxCount) {
-  const fetchCount = Math.min(maxCount + 40, 150);
+  const fetchCount = Math.min(maxCount + 70, 200);
   const yahooUrl = new URL("/v1/finance/screener/predefined/saved", `https://${YAHOO_HOST}`);
   yahooUrl.searchParams.set("formatted", "false");
   yahooUrl.searchParams.set("lang", "en-IN");
@@ -157,7 +158,7 @@ async function fetchFromYahooIndia(maxCount) {
     .slice(0, maxCount);
 }
 
-async function fetchTopGainers(maxCount = 60, indexName = DEFAULT_INDEX) {
+async function fetchTopGainers(maxCount = DEFAULT_LIMIT, indexName = DEFAULT_INDEX) {
   try {
     const nseList = await fetchFromNSEIndices(maxCount, indexName);
     if (nseList.length > 0) {
@@ -279,7 +280,7 @@ export default {
     if (url.pathname === "/send-now") {
       try {
         const indexName = url.searchParams.get("index") || DEFAULT_INDEX;
-        const limit = Math.min(Number(url.searchParams.get("limit") || 60), 120);
+        const limit = Math.min(Number(url.searchParams.get("limit") || DEFAULT_LIMIT), 200);
         const { source, gainers } = await fetchTopGainers(limit, indexName);
 
         if (!gainers.length) {
@@ -303,7 +304,8 @@ export default {
     return Response.json({
       status: "ok",
       defaultIndex: DEFAULT_INDEX,
-      usage: "/send-now?limit=60"
+      defaultLimit: DEFAULT_LIMIT,
+      usage: "/send-now?limit=50"
     });
   },
 
@@ -313,7 +315,7 @@ export default {
     ctx.waitUntil(
       (async () => {
         try {
-          const { source, gainers } = await fetchTopGainers(60, DEFAULT_INDEX);
+          const { source, gainers } = await fetchTopGainers(DEFAULT_LIMIT, DEFAULT_INDEX);
           if (gainers.length) {
             const prevStateMap = env.MARKET_KV ? (await env.MARKET_KV.get("prev_snap", "json")) || {} : {};
             const { messages, nextStateMap } = buildMessages(gainers, prevStateMap, source, 25);
