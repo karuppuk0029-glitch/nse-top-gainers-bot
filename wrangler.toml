@@ -1,13 +1,4 @@
-name = "nse-top-gainers-bot"
-main = "src/index.js"
-compatibility_date = "2026-12-01"
-
-[triggers]
-# Runs every 1 minute during NSE market hours (9:15 AM - 3:30 PM IST, Mon-Fri)
-crons = ["* 3-10 * * 1-5"]
-
-# Optional: Create a KV namespace named MARKET_KV in Cloudflare Workers -> Storage & Databases -> KV
-# and paste its ID below to track exact 1-minute volume increases/decreases
-# [[kv_namespaces]]
-# binding = "MARKET_KV"
-# id = "YOUR_KV_NAMESPACE_ID"
+"kv_namespaces": [{
+                    "binding": "KV_BINDING",
+                    "id": "4cf9f82d67ad427ab56e8a8cf1afa21c"
+                 }]
