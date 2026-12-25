@@ -1,6 +1,5 @@
 const DEFAULT_INDEX = "NIFTY TOTAL MARKET";
-const DEFAULT_LIMIT = 50; // Sends Ranks 1 to 50 clean EQ gainers
-const CHUNK_SIZE = 15;    // 15 stocks per message (~2,300 chars) so HTML never truncates at byte 4096
+const DEFAULT_LIMIT = 30; // Sends Ranks 1 to 30 in a SINGLE Telegram message
 const HIGH_VOL_THRESHOLD = 500000; // 5 Lakh shares = High Volume (🟢), below = Low Volume (🔴)
 
 const BLOCKED_SERIES = new Set([
@@ -39,6 +38,13 @@ function parseCleanNumber(val) {
   const cleaned = String(val).replace(/,/g, "").trim();
   const num = Number(cleaned);
   return Number.isFinite(num) ? num : 0;
+}
+
+function formatIndianVol(vol) {
+  if (vol >= 10000000) return `${(vol / 10000000).toFixed(2)}Cr`;
+  if (vol >= 100000) return `${(vol / 100000).toFixed(2)}L`;
+  if (vol >= 1000) return `${(vol / 1000).toFixed(1)}K`;
+  return String(vol);
 }
 
 function isAllowedEquity(item) {
@@ -82,7 +88,7 @@ function extractCookies(response) {
     .join("; ");
 }
 
-// Primary Source: NSE equity-stockIndices (750 stocks -> Ranks 1 to 50 clean EQ gainers + real volume)
+// Primary Source: NSE equity-stockIndices (750 stocks -> Top 30 clean EQ gainers + real volume)
 async function fetchFromNSEIndices(maxCount, indexName = DEFAULT_INDEX) {
   const warmUrl = new URL("/market-data/live-equity-market", `https://${NSE_HOST}`).toString();
   const warmRes = await fetch(warmUrl, {
@@ -126,14 +132,14 @@ async function fetchFromNSEIndices(maxCount, indexName = DEFAULT_INDEX) {
     .slice(0, maxCount);
 }
 
-// Fallback Source: Yahoo Finance India Top Gainers (Combines day_gainers_in + NSI POST screener to guarantee 1 to 50)
+// Fallback Source: Yahoo Finance India Top Gainers
 async function fetchFromYahooIndia(maxCount) {
   const yahooUrl = new URL("/v1/finance/screener/predefined/saved", `https://${YAHOO_HOST}`);
   yahooUrl.searchParams.set("formatted", "false");
   yahooUrl.searchParams.set("lang", "en-IN");
   yahooUrl.searchParams.set("region", "IN");
   yahooUrl.searchParams.set("scrIds", "day_gainers_in");
-  yahooUrl.searchParams.set("count", "250");
+  yahooUrl.searchParams.set("count", "150");
 
   const res = await fetch(yahooUrl.toString(), {
     headers: {
@@ -147,8 +153,7 @@ async function fetchFromYahooIndia(maxCount) {
   const json = await res.json();
   let quotes = json?.finance?.result?.[0]?.quotes || [];
 
-  // Query Yahoo's NSE (NSI) equity screener directly to guarantee 50+ gainers when day_gainers_in caps at 30
-  if (quotes.length < maxCount + 25) {
+  if (quotes.length < maxCount + 15) {
     try {
       const customUrl = new URL("/v1/finance/screener", `https://${YAHOO_HOST}`);
       customUrl.searchParams.set("formatted", "false");
@@ -163,7 +168,7 @@ async function fetchFromYahooIndia(maxCount) {
           "Accept": "application/json"
         },
         body: JSON.stringify({
-          size: 150,
+          size: 100,
           offset: 0,
           sortField: "percentchange",
           sortType: "DESC",
@@ -231,7 +236,7 @@ function analyzeVolumeAndFlow(stock, prevSnap) {
   const vol = parseCleanNumber(stock.trade_quantity);
 
   const isHighVol = vol >= HIGH_VOL_THRESHOLD;
-  const volBadge = isHighVol ? "🟢 High Vol" : "🔴 Low Vol";
+  const volBadge = isHighVol ? "🟢" : "🔴";
 
   const range = high - low;
   const buyRatio = range > 0 ? (ltp - low) / range : (ltp >= open ? 0.75 : 0.25);
@@ -244,24 +249,21 @@ function analyzeVolumeAndFlow(stock, prevSnap) {
     const priceUp = ltp >= prevSnap.ltp;
 
     if (priceUp && deltaVol > 0) {
-      flowStatus = `Buy ▲ 🟢 (+${deltaVol.toLocaleString("en-IN")}) | Sell ▼ 🔴`;
+      flowStatus = `Buy▲🟢(+${formatIndianVol(deltaVol)}) Sell▼🔴`;
     } else if (!priceUp && deltaVol > 0) {
-      flowStatus = `Sell ▲ 🔴 (+${deltaVol.toLocaleString("en-IN")}) | Buy ▼ 🔴`;
+      flowStatus = `Sell▲🔴(+${formatIndianVol(deltaVol)}) Buy▼🔴`;
     } else {
-      flowStatus = buyVol >= sellVol ? "Buy ▲ 🟢 | Sell ▼ 🔴" : "Sell ▲ 🔴 | Buy ▼ 🔴";
+      flowStatus = buyVol >= sellVol ? "Buy▲🟢 Sell▼🔴" : "Sell▲🔴 Buy▼🔴";
     }
   } else {
-    if (buyVol >= sellVol) {
-      flowStatus = `Buy ▲ 🟢 (${Math.round(buyRatio * 100)}%) | Sell ▼ 🔴 (${Math.round((1 - buyRatio) * 100)}%)`;
-    } else {
-      flowStatus = `Sell ▲ 🔴 (${Math.round((1 - buyRatio) * 100)}%) | Buy ▼ 🔴 (${Math.round(buyRatio * 100)}%)`;
-    }
+    flowStatus = buyVol >= sellVol ? "Buy▲🟢 Sell▼🔴" : "Sell▲🔴 Buy▼🔴";
   }
 
   return { vol, volBadge, flowStatus, ltp };
 }
 
-function buildMessages(gainers, prevStateMap = {}, label = DEFAULT_INDEX, chunkSize = CHUNK_SIZE) {
+// Single-batch builder: fits all 30 stocks (~3,300 chars) cleanly inside 1 Telegram message
+function buildSingleMessage(gainers, prevStateMap = {}, label = DEFAULT_INDEX) {
   const timeIst = new Date().toLocaleString("en-IN", {
     timeZone: "Asia/Kolkata",
     hour: "2-digit",
@@ -271,50 +273,31 @@ function buildMessages(gainers, prevStateMap = {}, label = DEFAULT_INDEX, chunkS
     month: "short"
   });
 
-  const messages = [];
   const nextStateMap = {};
-  const totalPages = Math.ceil(gainers.length / chunkSize);
+  let text = `🟢 <b>NSE Top 1–${gainers.length} Gainers [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
 
-  for (let i = 0; i < gainers.length; i += chunkSize) {
-    const chunk = gainers.slice(i, i + chunkSize);
-    const page = Math.floor(i / chunkSize) + 1;
-    const startRank = i + 1;
-    const endRank = i + chunk.length;
+  gainers.forEach((s, idx) => {
+    const rank = idx + 1;
+    const sym = escapeHtml(s.symbol);
+    const ltp = parseCleanNumber(s.ltp).toFixed(2);
+    const pct = parseCleanNumber(s.perChange).toFixed(2);
+    const prevClose = parseCleanNumber(s.prev_price).toFixed(2);
+    const high = parseCleanNumber(s.high_price || s.ltp).toFixed(2);
+    const low = parseCleanNumber(s.low_price || s.ltp).toFixed(2);
 
-    let text = `🟢 <b>NSE Top 1–${gainers.length} Gainers (#${startRank}–#${endRank}) [${escapeHtml(label)}] (${page}/${totalPages})</b> • ${timeIst} IST\n\n`;
+    const analysis = analyzeVolumeAndFlow(s, prevStateMap[s.symbol]);
+    nextStateMap[s.symbol] = { vol: analysis.vol, ltp: analysis.ltp };
 
-    chunk.forEach((s, idx) => {
-      const rank = i + idx + 1;
-      const sym = escapeHtml(s.symbol);
-      const ltp = parseCleanNumber(s.ltp).toFixed(2);
-      const pct = parseCleanNumber(s.perChange).toFixed(2);
-      const prevClose = parseCleanNumber(s.prev_price).toFixed(2);
-      const netChange = (parseCleanNumber(s.ltp) - parseCleanNumber(s.prev_price)).toFixed(2);
-      const high = parseCleanNumber(s.high_price || s.ltp).toFixed(2);
-      const low = parseCleanNumber(s.low_price || s.ltp).toFixed(2);
+    const line =
+      `${rank}. <b>${sym}</b> ₹${ltp} (<b>+${pct}%</b>) | P:${prevClose} H:${high} L:${low}\n` +
+      `   Vol:${formatIndianVol(analysis.vol)}${analysis.volBadge} | ${analysis.flowStatus}\n`;
 
-      const analysis = analyzeVolumeAndFlow(s, prevStateMap[s.symbol]);
-      nextStateMap[s.symbol] = { vol: analysis.vol, ltp: analysis.ltp };
-
-      const block =
-        `${rank}. <b>${sym}</b> | <b>₹${ltp}</b> (+₹${netChange} / <b>+${pct}%</b>)\n` +
-        `   Prev: ₹${prevClose} | H: ₹${high} | L: ₹${low}\n` +
-        `   Vol: <b>${analysis.vol.toLocaleString("en-IN")}</b> (${analysis.volBadge}) | ${analysis.flowStatus}\n`;
-
-      if (text.length + block.length > 3800) {
-        messages.push(text);
-        text = `🟢 <b>NSE Top 1–${gainers.length} Gainers (cont.)</b> • ${timeIst} IST\n\n` + block;
-      } else {
-        text += block;
-      }
-    });
-
-    if (text.trim()) {
-      messages.push(text);
+    if (text.length + line.length <= 4050) {
+      text += line;
     }
-  }
+  });
 
-  return { messages, nextStateMap };
+  return { messages: [text], nextStateMap };
 }
 
 async function sendTelegramMessages(env, messages) {
@@ -344,7 +327,7 @@ export default {
     if (url.pathname === "/send-now") {
       try {
         const indexName = url.searchParams.get("index") || DEFAULT_INDEX;
-        const limit = Math.min(Number(url.searchParams.get("limit") || DEFAULT_LIMIT), 200);
+        const limit = Math.min(Number(url.searchParams.get("limit") || DEFAULT_LIMIT), 35);
         const { source, gainers } = await fetchTopGainers(limit, indexName);
 
         if (!gainers.length) {
@@ -352,14 +335,14 @@ export default {
         }
 
         const prevStateMap = env.MARKET_KV ? (await env.MARKET_KV.get("prev_snap", "json")) || {} : {};
-        const { messages, nextStateMap } = buildMessages(gainers, prevStateMap, source, CHUNK_SIZE);
+        const { messages, nextStateMap } = buildSingleMessage(gainers, prevStateMap, source);
 
         if (env.MARKET_KV) {
           await env.MARKET_KV.put("prev_snap", JSON.stringify(nextStateMap));
         }
 
         const telegram = await sendTelegramMessages(env, messages);
-        return Response.json({ status: "ok", version: "v4-ranks-1-to-50", source, count: gainers.length, parts: messages.length, telegram });
+        return Response.json({ status: "ok", version: "v5-single-batch-top30", source, count: gainers.length, parts: messages.length, telegram });
       } catch (err) {
         return Response.json({ status: "error", error: String(err) }, { status: 500 });
       }
@@ -367,10 +350,10 @@ export default {
 
     return Response.json({
       status: "ok",
-      version: "v4-ranks-1-to-50",
+      version: "v5-single-batch-top30",
       defaultIndex: DEFAULT_INDEX,
       defaultLimit: DEFAULT_LIMIT,
-      usage: "/send-now?limit=50"
+      usage: "/send-now"
     });
   },
 
@@ -383,7 +366,7 @@ export default {
           const { source, gainers } = await fetchTopGainers(DEFAULT_LIMIT, DEFAULT_INDEX);
           if (gainers.length) {
             const prevStateMap = env.MARKET_KV ? (await env.MARKET_KV.get("prev_snap", "json")) || {} : {};
-            const { messages, nextStateMap } = buildMessages(gainers, prevStateMap, source, CHUNK_SIZE);
+            const { messages, nextStateMap } = buildSingleMessage(gainers, prevStateMap, source);
 
             if (env.MARKET_KV) {
               await env.MARKET_KV.put("prev_snap", JSON.stringify(nextStateMap));
