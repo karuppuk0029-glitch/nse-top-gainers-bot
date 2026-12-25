@@ -1,5 +1,7 @@
 const DEFAULT_INDEX = "NIFTY TOTAL MARKET";
 const DEFAULT_LIMIT = 30;
+const MIN_PRICE = 100; // Skip stocks below ₹100
+const MAX_PRICE = 700; // Skip stocks above ₹700
 const HIGH_VOL_THRESHOLD = 500000;
 
 const BLOCKED_SERIES = new Set([
@@ -57,6 +59,23 @@ function formatIndianVol(vol) {
   return String(vol);
 }
 
+// Check if published TODAY or YESTERDAY in IST (Asia/Kolkata)
+function getTodayOrYesterdayLabelIST(pubDateMs) {
+  if (!pubDateMs || Number.isNaN(pubDateMs)) return null;
+
+  const now = new Date();
+  const todayStr = now.toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+
+  const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+  const yesterdayStr = yesterday.toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+
+  const pubStr = new Date(pubDateMs).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+
+  if (pubStr === todayStr) return "Today";
+  if (pubStr === yesterdayStr) return "Yesterday";
+  return null;
+}
+
 function isAllowedEquity(item) {
   const symbol = String(item?.symbol || "").trim().toUpperCase();
   if (!symbol || symbol.includes(" ")) return false;
@@ -66,6 +85,10 @@ function isAllowedEquity(item) {
   if (BLOCKED_SERIES.has(series) || series !== "EQ") return false;
 
   return true;
+}
+
+function isAllowedPriceRange(ltp) {
+  return ltp >= MIN_PRICE && ltp <= MAX_PRICE;
 }
 
 function isMarketOpenIST() {
@@ -124,7 +147,15 @@ async function fetchFromNSEIndices(maxCount, indexName = DEFAULT_INDEX) {
   const list = json?.data || [];
 
   return list
-    .filter((item) => item?.priority !== 1 && isAllowedEquity(item) && parseCleanNumber(item.pChange) > 0)
+    .filter((item) => {
+      const ltp = parseCleanNumber(item.lastPrice);
+      return (
+        item?.priority !== 1 &&
+        isAllowedEquity(item) &&
+        isAllowedPriceRange(ltp) &&
+        parseCleanNumber(item.pChange) > 0
+      );
+    })
     .map((item) => ({
       symbol: item.symbol,
       ltp: parseCleanNumber(item.lastPrice),
@@ -150,7 +181,7 @@ async function fetchFromYahooIndia(maxCount) {
   yahooUrl.searchParams.set("lang", "en-IN");
   yahooUrl.searchParams.set("region", "IN");
   yahooUrl.searchParams.set("scrIds", "day_gainers_in");
-  yahooUrl.searchParams.set("count", "150");
+  yahooUrl.searchParams.set("count", "200");
 
   const res = await fetch(yahooUrl.toString(), {
     headers: {
@@ -164,7 +195,7 @@ async function fetchFromYahooIndia(maxCount) {
   const json = await res.json();
   let quotes = json?.finance?.result?.[0]?.quotes || [];
 
-  if (quotes.length < maxCount + 15) {
+  if (quotes.length < 100) {
     try {
       const customUrl = new URL("/v1/finance/screener", `https://${YAHOO_HOST}`);
       customUrl.searchParams.set("formatted", "false");
@@ -179,7 +210,7 @@ async function fetchFromYahooIndia(maxCount) {
           "Accept": "application/json"
         },
         body: JSON.stringify({
-          size: 100,
+          size: 150,
           offset: 0,
           sortField: "percentchange",
           sortType: "DESC",
@@ -189,7 +220,8 @@ async function fetchFromYahooIndia(maxCount) {
             operands: [
               { operator: "eq", operands: ["region", "in"] },
               { operator: "eq", operands: ["exchange", "NSI"] },
-              { operator: "gt", operands: ["percentchange", 0] }
+              { operator: "gt", operands: ["percentchange", 0] },
+              { operator: "btwn", operands: ["intradayprice", MIN_PRICE, MAX_PRICE] }
             ]
           }
         })
@@ -198,8 +230,8 @@ async function fetchFromYahooIndia(maxCount) {
       if (customRes.ok) {
         const customJson = await customRes.json();
         const customQuotes = customJson?.finance?.result?.[0]?.quotes || [];
-        if (customQuotes.length > quotes.length) {
-          quotes = customQuotes;
+        if (customQuotes.length > 0) {
+          quotes = [...quotes, ...customQuotes];
         }
       }
     } catch (e) {
@@ -207,10 +239,14 @@ async function fetchFromYahooIndia(maxCount) {
     }
   }
 
-  return quotes
-    .filter((q) => String(q?.symbol || "").endsWith(".NS"))
-    .map((q) => ({
-      symbol: q.symbol.replace(/\.NS$/i, ""),
+  const uniqueMap = new Map();
+  for (const q of quotes) {
+    if (!String(q?.symbol || "").endsWith(".NS")) continue;
+    const sym = q.symbol.replace(/\.NS$/i, "");
+    if (uniqueMap.has(sym)) continue;
+
+    const mapped = {
+      symbol: sym,
       series: "EQ",
       ltp: parseCleanNumber(q.regularMarketPrice),
       perChange: parseCleanNumber(q.regularMarketChangePercent),
@@ -224,24 +260,24 @@ async function fetchFromYahooIndia(maxCount) {
       twoHundredDayAvg: parseCleanNumber(q.twoHundredDayAverage),
       trailingPE: parseCleanNumber(q.trailingPE),
       marketCapCr: parseCleanNumber(q.marketCap) / 10000000
-    }))
-    .filter((item) => isAllowedEquity(item) && item.perChange > 0)
+    };
+
+    if (isAllowedEquity(mapped) && isAllowedPriceRange(mapped.ltp) && mapped.perChange > 0) {
+      uniqueMap.set(sym, mapped);
+    }
+  }
+
+  return Array.from(uniqueMap.values())
     .sort((a, b) => b.perChange - a.perChange)
     .slice(0, maxCount);
 }
 
-// Always returns a clickable news link + short headline (Google News India RSS -> Yahoo Search -> Guaranteed NSE/News Search link)
-async function fetchLatestStockNews(symbol) {
-  const fallbackSearchUrl = new URL("/search", `https://${GOOGLE_NEWS_HOST}`);
-  fallbackSearchUrl.searchParams.set("q", `${symbol} NSE share news`);
-  fallbackSearchUrl.searchParams.set("hl", "en-IN");
-  fallbackSearchUrl.searchParams.set("gl", "IN");
-  fallbackSearchUrl.searchParams.set("ceid", "IN:en");
-
-  // 1. Try Google News India RSS feed (reliable for Indian NSE stocks)
+// Fetch news published TODAY or YESTERDAY in IST for any stock
+async function fetchTodayOrYesterdayNews(symbol) {
+  // 1. Google News India RSS (`when:2d`) + exact IST Today/Yesterday check
   try {
     const rssUrl = new URL("/rss/search", `https://${GOOGLE_NEWS_HOST}`);
-    rssUrl.searchParams.set("q", `${symbol} NSE stock`);
+    rssUrl.searchParams.set("q", `${symbol} NSE stock when:2d`);
     rssUrl.searchParams.set("hl", "en-IN");
     rssUrl.searchParams.set("gl", "IN");
     rssUrl.searchParams.set("ceid", "IN:en");
@@ -255,30 +291,38 @@ async function fetchLatestStockNews(symbol) {
 
     if (res.ok) {
       const xml = await res.text();
-      const itemMatch = xml.match(/<item>([\s\S]*?)<\/item>/i);
-      if (itemMatch) {
-        const block = itemMatch[1];
+      const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/gi)];
+
+      for (const match of items) {
+        const block = match[1];
         const titleMatch = block.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
         const linkMatch = block.match(/<link>([\s\S]*?)<\/link>/i);
-        if (titleMatch && linkMatch) {
+        const pubMatch = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i);
+
+        if (titleMatch && linkMatch && pubMatch) {
+          const pubMs = Date.parse(pubMatch[1].trim());
+          const dayLabel = getTodayOrYesterdayLabelIST(pubMs);
+          if (!dayLabel) continue;
+
           const cleanTitle = decodeXmlEntities(titleMatch[1]).replace(/\s+-\s+[^-]+$/, "").trim();
           const cleanLink = decodeXmlEntities(linkMatch[1]).trim();
+
           if (cleanTitle && cleanLink.startsWith("http")) {
-            const shortTitle = cleanTitle.length > 36 ? `${cleanTitle.slice(0, 33)}...` : cleanTitle;
-            return { title: shortTitle, link: cleanLink };
+            const shortTitle = cleanTitle.length > 28 ? `${cleanTitle.slice(0, 25)}...` : cleanTitle;
+            return { title: `${shortTitle} (${dayLabel})`, link: cleanLink };
           }
         }
       }
     }
   } catch (e) {
-    // Fall through to Yahoo search
+    // Fall through to Yahoo Search check
   }
 
-  // 2. Try Yahoo Finance Search API
+  // 2. Yahoo Finance Search API with strict Today/Yesterday IST check
   try {
     const searchUrl = new URL("/v1/finance/search", `https://${YAHOO_HOST}`);
     searchUrl.searchParams.set("q", `${symbol}.NS`);
-    searchUrl.searchParams.set("newsCount", "1");
+    searchUrl.searchParams.set("newsCount", "3");
     searchUrl.searchParams.set("quotesCount", "0");
 
     const res = await fetch(searchUrl.toString(), {
@@ -290,19 +334,24 @@ async function fetchLatestStockNews(symbol) {
 
     if (res.ok) {
       const json = await res.json();
-      const topItem = json?.news?.[0];
-      if (topItem?.title && topItem?.link) {
-        const title = String(topItem.title).trim();
-        const shortTitle = title.length > 36 ? `${title.slice(0, 33)}...` : title;
-        return { title: shortTitle, link: String(topItem.link).trim() };
+      const newsList = json?.news || [];
+      for (const item of newsList) {
+        const pubMs = Number(item.providerPublishTime || 0) * 1000;
+        const dayLabel = getTodayOrYesterdayLabelIST(pubMs);
+        if (!dayLabel) continue;
+
+        if (item?.title && item?.link) {
+          const title = String(item.title).trim();
+          const shortTitle = title.length > 28 ? `${title.slice(0, 25)}...` : title;
+          return { title: `${shortTitle} (${dayLabel})`, link: String(item.link).trim() };
+        }
       }
     }
   } catch (e) {
-    // Fall through to guaranteed link
+    // Ignore errors
   }
 
-  // 3. Always return a clickable Google News search link so 🔗 is never missing
-  return { title: `${symbol} News`, link: fallbackSearchUrl.toString() };
+  return null;
 }
 
 async function fetchTopGainers(maxCount = DEFAULT_LIMIT, indexName = DEFAULT_INDEX) {
@@ -353,8 +402,8 @@ function analyzeStock(stock, prevSnap) {
   }
 
   const isIntradayPick =
-    ltp >= 100 &&
-    ltp <= 1500 &&
+    ltp >= MIN_PRICE &&
+    ltp <= MAX_PRICE &&
     isHighVol &&
     buyRatio >= 0.60 &&
     pct >= 5.0 &&
@@ -375,7 +424,8 @@ function analyzeStock(stock, prevSnap) {
     (pe === 0 || (pe >= 5 && pe <= 55));
 
   const isLongTermPick =
-    ltp >= 100 &&
+    ltp >= MIN_PRICE &&
+    ltp <= MAX_PRICE &&
     isHighVol &&
     aboveLongTrend &&
     healthyFundamentals;
@@ -395,24 +445,20 @@ async function buildSingleMessage(gainers, prevStateMap = {}, label = DEFAULT_IN
 
   const nextStateMap = {};
   const analyzedItems = [];
-  const newsTargets = [];
 
   gainers.forEach((s, idx) => {
     const rank = idx + 1;
     const analysis = analyzeStock(s, prevStateMap[s.symbol]);
     nextStateMap[s.symbol] = { vol: analysis.vol, ltp: analysis.ltp };
     analyzedItems.push({ stock: s, rank, analysis });
-
-    if ((analysis.isIntradayPick || analysis.isLongTermPick) && newsTargets.length < 6) {
-      newsTargets.push(s.symbol);
-    }
   });
 
+  // Check Today/Yesterday news across ALL filtered stocks (up to 25)
   const newsMap = new Map();
   const newsResults = await Promise.all(
-    newsTargets.map(async (sym) => ({
-      symbol: sym,
-      news: await fetchLatestStockNews(sym)
+    analyzedItems.slice(0, 25).map(async ({ stock }) => ({
+      symbol: stock.symbol,
+      news: await fetchTodayOrYesterdayNews(stock.symbol)
     }))
   );
   for (const item of newsResults) {
@@ -421,7 +467,7 @@ async function buildSingleMessage(gainers, prevStateMap = {}, label = DEFAULT_IN
     }
   }
 
-  const header = `🟢 <b>NSE Top 1–${gainers.length} Gainers [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
+  const header = `🟢 <b>NSE ₹${MIN_PRICE}–₹${MAX_PRICE} Top Gainers [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
   const maxBodyChars = 4080 - header.length;
 
   let body = "";
@@ -489,11 +535,16 @@ export default {
     if (url.pathname === "/send-now") {
       try {
         const indexName = url.searchParams.get("index") || DEFAULT_INDEX;
-        const limit = Math.min(Number(url.searchParams.get("limit") || DEFAULT_LIMIT), 35);
+        const limit = Math.min(Number(url.searchParams.get("limit") || DEFAULT_LIMIT), 30);
         const { source, gainers } = await fetchTopGainers(limit, indexName);
 
         if (!gainers.length) {
-          return Response.json({ status: "empty", source, message: "No clean EQ gainers returned" });
+          return Response.json({
+            status: "empty",
+            source,
+            priceRange: `₹${MIN_PRICE}-₹${MAX_PRICE}`,
+            message: "No clean EQ gainers in ₹100–₹700 range"
+          });
         }
 
         const prevStateMap = env.MARKET_KV ? (await env.MARKET_KV.get("prev_snap", "json")) || {} : {};
@@ -506,8 +557,9 @@ export default {
         const telegram = await sendTelegramMessages(env, messages);
         return Response.json({
           status: "ok",
-          version: "v12-google-news-links",
+          version: "v16-price-100-700-all-news-2d",
           source,
+          priceRange: `₹${MIN_PRICE}-₹${MAX_PRICE}`,
           count: gainers.length,
           newsAttached,
           parts: messages.length,
@@ -520,9 +572,10 @@ export default {
 
     return Response.json({
       status: "ok",
-      version: "v12-google-news-links",
+      version: "v16-price-100-700-all-news-2d",
       defaultIndex: DEFAULT_INDEX,
-      defaultLimit: DEFAULT_LIMIT,
+      priceRange: `₹${MIN_PRICE}-₹${MAX_PRICE}`,
+      newsFilter: "TODAY_AND_YESTERDAY_IST_ALL_STOCKS",
       usage: "/send-now"
     });
   },
