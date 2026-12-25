@@ -1,6 +1,6 @@
 const DEFAULT_INDEX = "NIFTY TOTAL MARKET";
-const DEFAULT_LIMIT = 30; // Single-batch Top 30 clean EQ gainers
-const HIGH_VOL_THRESHOLD = 500000; // 5 Lakh shares = High Volume (🟢)
+const DEFAULT_LIMIT = 30;
+const HIGH_VOL_THRESHOLD = 500000;
 
 const BLOCKED_SERIES = new Set([
   "BE", "BL", "BT", "BZ", "GC", "IL", "IQ", "IT",
@@ -50,8 +50,6 @@ function formatIndianVol(vol) {
 function isAllowedEquity(item) {
   const symbol = String(item?.symbol || "").trim().toUpperCase();
   if (!symbol || symbol.includes(" ")) return false;
-
-  // Block suffixed symbols (-ST, -SM, -BE, -BL, -BT, -BZ, -RR, -NO, -N3, etc.) while keeping BAJAJ-AUTO
   if (/-(ST|SM|BE|BL|BT|BZ|RR|NO|N\d|P\d|W\d|Y\d)$/i.test(symbol)) return false;
 
   const series = String(item?.series || item?.meta?.series || "EQ").trim().toUpperCase();
@@ -88,7 +86,6 @@ function extractCookies(response) {
     .join("; ");
 }
 
-// Primary Source: NSE equity-stockIndices (750 stocks -> Top 30 clean EQ gainers + 52W/200DMA data)
 async function fetchFromNSEIndices(maxCount, indexName = DEFAULT_INDEX) {
   const warmUrl = new URL("/market-data/live-equity-market", `https://${NSE_HOST}`).toString();
   const warmRes = await fetch(warmUrl, {
@@ -137,7 +134,6 @@ async function fetchFromNSEIndices(maxCount, indexName = DEFAULT_INDEX) {
     .slice(0, maxCount);
 }
 
-// Fallback Source: Yahoo Finance India Top Gainers (includes PE, Market Cap, 200DMA & 52W High/Low)
 async function fetchFromYahooIndia(maxCount) {
   const yahooUrl = new URL("/v1/finance/screener/predefined/saved", `https://${YAHOO_HOST}`);
   yahooUrl.searchParams.set("formatted", "false");
@@ -224,6 +220,37 @@ async function fetchFromYahooIndia(maxCount) {
     .slice(0, maxCount);
 }
 
+async function fetchLatestStockNews(symbol) {
+  try {
+    const searchUrl = new URL("/v1/finance/search", `https://${YAHOO_HOST}`);
+    searchUrl.searchParams.set("q", `${symbol}.NS`);
+    searchUrl.searchParams.set("newsCount", "1");
+    searchUrl.searchParams.set("quotesCount", "0");
+
+    const res = await fetch(searchUrl.toString(), {
+      headers: {
+        "User-Agent": BROWSER_HEADERS["User-Agent"],
+        "Accept": "application/json"
+      }
+    });
+
+    if (!res.ok) return null;
+    const json = await res.json();
+    const newsList = json?.news || [];
+    if (!newsList.length) return null;
+
+    const topItem = newsList[0];
+    const title = String(topItem.title || "").trim();
+    const link = String(topItem.link || "").trim();
+    if (!title) return null;
+
+    const shortTitle = title.length > 42 ? `${title.slice(0, 39)}...` : title;
+    return { title: shortTitle, link };
+  } catch (e) {
+    return null;
+  }
+}
+
 async function fetchTopGainers(maxCount = DEFAULT_LIMIT, indexName = DEFAULT_INDEX) {
   try {
     const nseList = await fetchFromNSEIndices(maxCount, indexName);
@@ -271,8 +298,6 @@ function analyzeStock(stock, prevSnap) {
     flowStatus = isBuyDominant ? "Buy▲🟢 Sell▼🔴" : "Sell▲🔴 Buy▼🔴";
   }
 
-  // 1. Intraday Suitability Filter:
-  // ₹100-₹1,500 price + High Vol (>=5L) + Buy-dominant close (>=60%) + +5% to +16% gain
   const isIntradayPick =
     ltp >= 100 &&
     ltp <= 1500 &&
@@ -281,9 +306,6 @@ function analyzeStock(stock, prevSnap) {
     pct >= 5.0 &&
     pct <= 16.0;
 
-  // 2. Long-Term Investment Quality Filter:
-  // Price >= ₹100 + Institutional Vol (>=5L) + Trading in upper 52W trend (above 200DMA or >=75% of 52W High)
-  // + Healthy valuation/scale (when PE/MCap available: MCap >= ₹1,000 Cr & reasonable PE 5-55)
   const yearHigh = parseCleanNumber(stock.yearHigh);
   const twoHundredDMA = parseCleanNumber(stock.twoHundredDayAvg);
   const pe = parseCleanNumber(stock.trailingPE);
@@ -307,8 +329,7 @@ function analyzeStock(stock, prevSnap) {
   return { vol, volBadge, flowStatus, ltp, isIntradayPick, isLongTermPick };
 }
 
-// Single-batch builder: fits all 30 stocks + 🎯 INTRADAY & 🏛️ LONG-TERM tags inside 1 Telegram message
-function buildSingleMessage(gainers, prevStateMap = {}, label = DEFAULT_INDEX) {
+async function buildSingleMessage(gainers, prevStateMap = {}, label = DEFAULT_INDEX) {
   const timeIst = new Date().toLocaleString("en-IN", {
     timeZone: "Asia/Kolkata",
     hour: "2-digit",
@@ -319,21 +340,44 @@ function buildSingleMessage(gainers, prevStateMap = {}, label = DEFAULT_INDEX) {
   });
 
   const nextStateMap = {};
-  const intradayPicks = [];
-  const longTermPicks = [];
-  let body = "";
+  const analyzedItems = [];
+  const newsTargets = [];
 
   gainers.forEach((s, idx) => {
     const rank = idx + 1;
+    const analysis = analyzeStock(s, prevStateMap[s.symbol]);
+    nextStateMap[s.symbol] = { vol: analysis.vol, ltp: analysis.ltp };
+    analyzedItems.push({ stock: s, rank, analysis });
+
+    if ((analysis.isIntradayPick || analysis.isLongTermPick) && newsTargets.length < 5) {
+      newsTargets.push(s.symbol);
+    }
+  });
+
+  const newsMap = new Map();
+  const newsResults = await Promise.all(
+    newsTargets.map(async (sym) => ({
+      symbol: sym,
+      news: await fetchLatestStockNews(sym)
+    }))
+  );
+  for (const item of newsResults) {
+    if (item.news) {
+      newsMap.set(item.symbol, item.news);
+    }
+  }
+
+  const header = `🟢 <b>NSE Top 1–${gainers.length} Gainers [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
+  const maxBodyChars = 4080 - header.length;
+
+  let body = "";
+  for (const { stock: s, rank, analysis } of analyzedItems) {
     const sym = escapeHtml(s.symbol);
     const ltp = parseCleanNumber(s.ltp).toFixed(2);
     const pct = parseCleanNumber(s.perChange).toFixed(2);
     const prevClose = parseCleanNumber(s.prev_price).toFixed(2);
     const high = parseCleanNumber(s.high_price || s.ltp).toFixed(2);
     const low = parseCleanNumber(s.low_price || s.ltp).toFixed(2);
-
-    const analysis = analyzeStock(s, prevStateMap[s.symbol]);
-    nextStateMap[s.symbol] = { vol: analysis.vol, ltp: analysis.ltp };
 
     let pickTag = "";
     if (analysis.isIntradayPick && analysis.isLongTermPick) {
@@ -344,34 +388,26 @@ function buildSingleMessage(gainers, prevStateMap = {}, label = DEFAULT_INDEX) {
       pickTag = " 🏛️<b>LONG</b>";
     }
 
-    if (analysis.isIntradayPick) {
-      intradayPicks.push(`#${rank} <b>${sym}</b> (₹${ltp})`);
-    }
-    if (analysis.isLongTermPick) {
-      longTermPicks.push(`#${rank} <b>${sym}</b> (₹${ltp})`);
+    let newsPart = "";
+    const stockNews = newsMap.get(s.symbol);
+    if (stockNews && stockNews.title) {
+      const safeTitle = escapeHtml(stockNews.title);
+      newsPart = stockNews.link
+        ? ` | 📰 <a href="${stockNews.link}">${safeTitle} 🔗</a>`
+        : ` | 📰 ${safeTitle}`;
     }
 
     const line =
       `${rank}. <b>${sym}</b>${pickTag} ₹${ltp} (<b>+${pct}%</b>) | P:${prevClose} H:${high} L:${low}\n` +
-      `   Vol:${formatIndianVol(analysis.vol)}${analysis.volBadge} | ${analysis.flowStatus}\n`;
+      `   Vol:${formatIndianVol(analysis.vol)}${analysis.volBadge} | ${analysis.flowStatus}${newsPart}\n`;
 
-    if (body.length + line.length <= 3550) {
+    if (body.length + line.length <= maxBodyChars) {
       body += line;
     }
-  });
+  }
 
-  const intraLine = intradayPicks.length
-    ? `🎯 <b>Intraday:</b> ${intradayPicks.slice(0, 3).join(", ")}\n`
-    : `🎯 <b>Intraday:</b> None\n`;
-
-  const longLine = longTermPicks.length
-    ? `🏛️ <b>Long Term:</b> ${longTermPicks.slice(0, 3).join(", ")}\n\n`
-    : `🏛️ <b>Long Term:</b> None\n\n`;
-
-  const header = `🟢 <b>NSE Top 1–${gainers.length} Gainers [${escapeHtml(label)}]</b> • ${timeIst} IST\n`;
-  const fullText = (header + intraLine + longLine + body).slice(0, 4090);
-
-  return { messages: [fullText], nextStateMap, intradayPicks, longTermPicks };
+  const fullText = (header + body).slice(0, 4090);
+  return { messages: [fullText], nextStateMap, newsAttached: newsMap.size };
 }
 
 async function sendTelegramMessages(env, messages) {
@@ -409,7 +445,7 @@ export default {
         }
 
         const prevStateMap = env.MARKET_KV ? (await env.MARKET_KV.get("prev_snap", "json")) || {} : {};
-        const { messages, nextStateMap, intradayPicks, longTermPicks } = buildSingleMessage(gainers, prevStateMap, source);
+        const { messages, nextStateMap, newsAttached } = await buildSingleMessage(gainers, prevStateMap, source);
 
         if (env.MARKET_KV) {
           await env.MARKET_KV.put("prev_snap", JSON.stringify(nextStateMap));
@@ -418,11 +454,10 @@ export default {
         const telegram = await sendTelegramMessages(env, messages);
         return Response.json({
           status: "ok",
-          version: "v7-intraday-and-longterm",
+          version: "v11-inline-tags-only",
           source,
           count: gainers.length,
-          intradayPicksCount: intradayPicks.length,
-          longTermPicksCount: longTermPicks.length,
+          newsAttached,
           parts: messages.length,
           telegram
         });
@@ -433,7 +468,7 @@ export default {
 
     return Response.json({
       status: "ok",
-      version: "v7-intraday-and-longterm",
+      version: "v11-inline-tags-only",
       defaultIndex: DEFAULT_INDEX,
       defaultLimit: DEFAULT_LIMIT,
       usage: "/send-now"
@@ -449,7 +484,7 @@ export default {
           const { source, gainers } = await fetchTopGainers(DEFAULT_LIMIT, DEFAULT_INDEX);
           if (gainers.length) {
             const prevStateMap = env.MARKET_KV ? (await env.MARKET_KV.get("prev_snap", "json")) || {} : {};
-            const { messages, nextStateMap } = buildSingleMessage(gainers, prevStateMap, source);
+            const { messages, nextStateMap } = await buildSingleMessage(gainers, prevStateMap, source);
 
             if (env.MARKET_KV) {
               await env.MARKET_KV.put("prev_snap", JSON.stringify(nextStateMap));
