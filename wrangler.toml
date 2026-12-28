@@ -3,7 +3,7 @@ main = "src/index.js"
 compatibility_date = "2026-12-01"
 
 [triggers]
-crons = ["* 3-10 * * 1-5"]
+crons = ["*/3 3-10 * * 1-5"]
 
 [[kv_namespaces]]
 binding = "MARKET_KV"
