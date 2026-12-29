@@ -1,10 +1,13 @@
-name = "nse-top-gainers-bot"
-main = "src/index.js"
-compatibility_date = "2026-12-01"
+name = "nse-market-movers-worker"
+main = "index.js"
+compatibility_date = "2026-12-28"
 
 [triggers]
-crons = ["*/3 3-10 * * 1-5"]
+# Cloudflare cron minimum granularity is 1 minute.
+# Running every 2 or 3 minutes alternates: Run 1 = TOP HIGH 50 (+%), Run 2 = TOP LOW 50 (-%) within each 5-min window.
+crons = ["*/2 3-10 * * 1-5"]
 
-[[kv_namespaces]]
-binding = "MARKET_KV"
-id = "4cf9f82d67ad427ab56e8a8cf1afa21c"
+# Bind your KV namespace ID below in Cloudflare Dashboard or here:
+# [[kv_namespaces]]
+# binding = "MARKET_KV"
+# id = "YOUR_KV_NAMESPACE_ID"
