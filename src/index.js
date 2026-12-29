@@ -3,6 +3,7 @@ const DEFAULT_LIMIT = 50;
 const HIGH_VOL_THRESHOLD = 500000;
 const NEWS_CACHE_TTL_SECONDS = 300;
 const EQUITY_LIST_TTL_SECONDS = 86400;
+const SENT_DEDUP_TTL_SECONDS = 86400; // 24 hours per IST trading day
 const MAX_NEWS_LOOKUPS_PER_RUN = 14;
 
 const BLOCKED_SERIES = new Set([
@@ -14,7 +15,6 @@ const BLOCKED_SERIES = new Set([
 const NSE_HOST = "www.nseindia.com";
 const NSE_ARCHIVES_HOST = "archives.nseindia.com";
 const YAHOO_HOST = "query1.finance.yahoo.com";
-const GOOGLE_NEWS_HOST = "news.google.com";
 const BING_NEWS_HOST = "www.bing.com";
 const TG_HOST = "api.telegram.org";
 
@@ -24,6 +24,24 @@ const GLOBAL_MARKET_RSS_FEEDS = [
   "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms",
   "https://www.livemint.com/rss/markets"
 ];
+
+// Only allow fundamental, financial, order, dividend, event & growth headlines
+const ALLOWED_NEWS_REGEX = /\b(growth|income|event|events|revenue|revenues|financial|financials|quarter|quarterly|q1|q2|q3|q4|fy\d{2,4}|result|results|annual report|dividend|dividends|purchase|purchases|acquire|acquires|acquisition|profit|profits|net profit|pat|operating profit|ebitda|order|orders|contract|contracts|bagged|bags|awarded|wins|won|sales|turnover|earnings|margin|margins|expands|expansion|capex|board meet|bonus|split|buyback|merger|demerger|jv|joint venture|mou|partnership|launch|launches|approval|usfda)\b/i;
+
+// Strictly block full OR truncated quote pages ("share pri...", "stock pri...", "live nse", etc.) and price-action chatter
+const BLOCKED_PRICE_NEWS_REGEX = /(share\s*pri|stock\s*pri|shares?\s*(jump|surge|rally|soar|plunge|tumble|fall|drop|slip|gain|rise|tank|zoom|hit)|stocks?\s*(jump|surge|rally|fall|drop|gain|rise|watch|buzz)|live\s*nse|live\s*bse|nse\s*live|bse\s*live|stock\s*quote|market\s*cap|upper\s*circuit|lower\s*circuit|52[\s-]*week|all[\s-]*time\s*high|record\s*high|top\s*gainers|top\s*losers|intraday|target\s*price|buy\s*or\s*sell|should\s*you\s*buy|technical\s*breakout|chart\s*check|sensex|nifty\s*today)/i;
+
+function isQualifyingFundamentalNews(title) {
+  const text = String(title || "").trim();
+  if (!text || text.length < 18) return false;
+
+  // Reject if the headline starts with "<Company Name> Share Pri..." or "<Company Name> Stock Pri..."
+  if (/^[a-z0-9\s&.-]{2,45}\b(share|stock)\s*pri/i.test(text)) return false;
+
+  const hasFundamentalCatalyst = ALLOWED_NEWS_REGEX.test(text);
+  const isPurePriceChatter = BLOCKED_PRICE_NEWS_REGEX.test(text);
+  return hasFundamentalCatalyst && !isPurePriceChatter;
+}
 
 const BROWSER_HEADERS = {
   "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -78,6 +96,20 @@ function isAllowedEquity(item) {
   if (BLOCKED_SERIES.has(series) || series !== "EQ") return false;
 
   return true;
+}
+
+function getTodayISTKey() {
+  const now = new Date();
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(now);
+  const y = parts.find((p) => p.type === "year")?.value || "2026";
+  const m = parts.find((p) => p.type === "month")?.value || "01";
+  const d = parts.find((p) => p.type === "day")?.value || "01";
+  return `sent_tg_stocks_${y}-${m}-${d}`;
 }
 
 function isMarketOpenIST() {
@@ -157,13 +189,22 @@ async function setCachedJson(env, key, data, ttlSeconds, budget) {
   await setEdgeCache(key, data, ttlSeconds);
 }
 
-// Alternates between Top High (Gainers) and Top Low (Losers) every 2.5 minutes inside a 5-minute cycle
+async function getAlreadySentSet(env, budget) {
+  const key = getTodayISTKey();
+  const list = await getCachedJson(env, key, budget);
+  return new Set(Array.isArray(list) ? list : []);
+}
+
+async function saveAlreadySentSet(env, sentSet, budget) {
+  const key = getTodayISTKey();
+  await setCachedJson(env, key, Array.from(sentSet), SENT_DEDUP_TTL_SECONDS, budget);
+}
+
 async function resolveCycleMode(env, budget, forcedMode) {
   if (forcedMode === "high" || forcedMode === "low") {
     return forcedMode;
   }
 
-  // Time-slot fallback (2.5 min = 150,000 ms): even slots = "high", odd slots = "low"
   const timeSlotMode = Math.floor(Date.now() / 150000) % 2 === 0 ? "high" : "low";
 
   if (env.MARKET_KV && budget.used + 2 <= budget.max) {
@@ -233,7 +274,7 @@ async function getAllNseEquities(env, budget) {
 }
 
 async function scanGlobalRssForAllNse(allEquities, env, budget) {
-  const cacheKey = "global_rss_2000_hits_v1";
+  const cacheKey = "global_rss_fundamental_hits_v3";
   const cached = await getCachedJson(env, cacheKey, budget);
   if (cached && Array.isArray(cached.hits)) {
     return cached.hits;
@@ -276,7 +317,7 @@ async function scanGlobalRssForAllNse(allEquities, env, budget) {
         if (titleMatch && linkMatch) {
           const title = decodeXmlEntities(titleMatch[1]).replace(/\s+-\s+[^-]+$/, "").trim();
           const link = decodeXmlEntities(linkMatch[1]).trim();
-          if (title && link.startsWith("http")) {
+          if (title && link.startsWith("http") && isQualifyingFundamentalNews(title)) {
             items.push({ title, link });
           }
         }
@@ -295,7 +336,7 @@ async function scanGlobalRssForAllNse(allEquities, env, budget) {
       const tokens = article.title.match(/\b[A-Z]{3,15}\b/g) || [];
       for (const tok of tokens) {
         if (symbolMap.has(tok) && !matchedMap.has(tok)) {
-          const shortTitle = article.title.length > 36 ? `${article.title.slice(0, 33)}...` : article.title;
+          const shortTitle = article.title.length > 42 ? `${article.title.slice(0, 39)}...` : article.title;
           matchedMap.set(tok, { symbol: tok, title: shortTitle, link: article.link });
         }
       }
@@ -303,7 +344,7 @@ async function scanGlobalRssForAllNse(allEquities, env, budget) {
       for (const entry of nameEntries) {
         if (matchedMap.has(entry.symbol)) continue;
         if (upperTitle.includes(entry.upperName)) {
-          const shortTitle = article.title.length > 36 ? `${article.title.slice(0, 33)}...` : article.title;
+          const shortTitle = article.title.length > 42 ? `${article.title.slice(0, 39)}...` : article.title;
           matchedMap.set(entry.symbol, { symbol: entry.symbol, title: shortTitle, link: article.link });
         }
       }
@@ -443,33 +484,30 @@ async function fetchYahooPredefined(scrId, budget) {
     .filter((item) => isAllowedEquity(item));
 }
 
-async function fetchLatestStockNews(symbol, companyName, preMatchedNewsMap, budget) {
+async function fetchQualifyingStockNews(symbol, companyName, preMatchedNewsMap, budget) {
   if (preMatchedNewsMap && preMatchedNewsMap.has(symbol)) {
-    return preMatchedNewsMap.get(symbol);
+    const pre = preMatchedNewsMap.get(symbol);
+    if (pre && isQualifyingFundamentalNews(pre.title)) {
+      return pre;
+    }
   }
 
-  const cacheKey = `news_5m_${symbol}`;
+  const cacheKey = `fund_news_5m_v2_${symbol}`;
   const cached = await getEdgeCache(cacheKey);
-  if (cached && cached.title && cached.link) {
-    return cached;
+  if (cached !== null) {
+    return cached.skip ? null : cached;
   }
-
-  const fallbackSearchUrl = new URL("/search", `https://${GOOGLE_NEWS_HOST}`);
-  fallbackSearchUrl.searchParams.set("q", `${symbol} NSE share news`);
-  fallbackSearchUrl.searchParams.set("hl", "en-IN");
-  fallbackSearchUrl.searchParams.set("gl", "IN");
-  fallbackSearchUrl.searchParams.set("ceid", "IN:en");
-  const fallbackObj = { title: `${symbol} News`, link: fallbackSearchUrl.toString() };
 
   if (budget.used >= budget.max) {
-    return fallbackObj;
+    return null;
   }
 
+  // 1. Yahoo Finance News
   try {
     budget.used++;
     const searchUrl = new URL("/v1/finance/search", `https://${YAHOO_HOST}`);
     searchUrl.searchParams.set("q", `${symbol}.NS`);
-    searchUrl.searchParams.set("newsCount", "2");
+    searchUrl.searchParams.set("newsCount", "5");
     searchUrl.searchParams.set("quotesCount", "0");
 
     const res = await fetch(searchUrl.toString(), {
@@ -481,24 +519,31 @@ async function fetchLatestStockNews(symbol, companyName, preMatchedNewsMap, budg
 
     if (res.ok) {
       const json = await res.json();
-      const topItem = json?.news?.[0];
-      if (topItem?.title && topItem?.link) {
-        const title = String(topItem.title).trim();
-        const shortTitle = title.length > 36 ? `${title.slice(0, 33)}...` : title;
-        const newsObj = { title: shortTitle, link: String(topItem.link).trim() };
-        await setEdgeCache(cacheKey, newsObj, NEWS_CACHE_TTL_SECONDS);
-        return newsObj;
+      const newsItems = json?.news || [];
+      for (const item of newsItems) {
+        const title = String(item?.title || "").trim();
+        const link = String(item?.link || "").trim();
+        if (title && link && isQualifyingFundamentalNews(title)) {
+          const shortTitle = title.length > 42 ? `${title.slice(0, 39)}...` : title;
+          const newsObj = { title: shortTitle, link };
+          await setEdgeCache(cacheKey, newsObj, NEWS_CACHE_TTL_SECONDS);
+          return newsObj;
+        }
       }
     }
   } catch (_) {}
 
-  if (budget.used + 8 <= budget.max) {
+  // 2. Bing News RSS targeted specifically at fundamental keywords
+  if (budget.used + 6 <= budget.max) {
     try {
       budget.used++;
       const cleanName = cleanCompanyBaseName(companyName || symbol);
-      const queryTerm = cleanName && cleanName.toUpperCase() !== symbol ? `${cleanName} ${symbol} NSE` : `${symbol} NSE stock`;
+      const queryTerm = cleanName && cleanName.toUpperCase() !== symbol ? `"${cleanName}" OR ${symbol}` : `${symbol} NSE`;
       const bingUrl = new URL("/news/search", `https://${BING_NEWS_HOST}`);
-      bingUrl.searchParams.set("q", `${queryTerm} share price news`);
+      bingUrl.searchParams.set(
+        "q",
+        `(${queryTerm}) (results OR revenue OR profit OR order OR dividend OR acquisition OR growth OR sales)`
+      );
       bingUrl.searchParams.set("format", "rss");
       bingUrl.searchParams.set("cc", "IN");
 
@@ -511,11 +556,12 @@ async function fetchLatestStockNews(symbol, companyName, preMatchedNewsMap, budg
 
       if (res.ok) {
         const xml = await res.text();
-        const itemMatch = xml.match(/<item>([\s\S]*?)<\/item>/i);
-        if (itemMatch) {
-          const block = itemMatch[1];
+        const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
+        let match;
+        while ((match = itemRegex.exec(xml)) !== null) {
+          const block = match[1];
           const titleMatch = block.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
-          const linkMatch = block.match(/<link>([\s\S]*?)<\/link>/i);
+          const linkMatch = block.match(/<link>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/link>/i);
           if (titleMatch && linkMatch) {
             const cleanTitle = decodeXmlEntities(titleMatch[1]).replace(/\s+-\s+[^-]+$/, "").trim();
             let cleanLink = decodeXmlEntities(linkMatch[1]).trim();
@@ -525,8 +571,8 @@ async function fetchLatestStockNews(symbol, companyName, preMatchedNewsMap, budg
               if (realUrl && realUrl.startsWith("http")) cleanLink = realUrl;
             } catch (_) {}
 
-            if (cleanTitle && cleanLink.startsWith("http")) {
-              const shortTitle = cleanTitle.length > 36 ? `${cleanTitle.slice(0, 33)}...` : cleanTitle;
+            if (cleanTitle && cleanLink.startsWith("http") && isQualifyingFundamentalNews(cleanTitle)) {
+              const shortTitle = cleanTitle.length > 42 ? `${cleanTitle.slice(0, 39)}...` : cleanTitle;
               const newsObj = { title: shortTitle, link: cleanLink };
               await setEdgeCache(cacheKey, newsObj, NEWS_CACHE_TTL_SECONDS);
               return newsObj;
@@ -537,8 +583,8 @@ async function fetchLatestStockNews(symbol, companyName, preMatchedNewsMap, budg
     } catch (_) {}
   }
 
-  await setEdgeCache(cacheKey, fallbackObj, 120);
-  return fallbackObj;
+  await setEdgeCache(cacheKey, { skip: true }, NEWS_CACHE_TTL_SECONDS);
+  return null;
 }
 
 async function fetchSideMovers(env, indexName = DEFAULT_INDEX, mode = "high", budget) {
@@ -666,7 +712,7 @@ function analyzeStock(stock, prevSnap) {
   return { vol, volBadge, flowStatus, ltp, isIntradayPick, isLongTermPick };
 }
 
-function formatStockLine(stock, rank, analysis, newsMap) {
+function formatStockLine(stock, rank, analysis, newsObj) {
   const sym = escapeHtml(stock.symbol);
   const ltp = parseCleanNumber(stock.ltp).toFixed(2);
   const rawPct = parseCleanNumber(stock.perChange);
@@ -684,12 +730,8 @@ function formatStockLine(stock, rank, analysis, newsMap) {
     pickTag = " 🏛️<b>LONG</b>";
   }
 
-  let newsPart = "";
-  const stockNews = newsMap.get(stock.symbol);
-  if (stockNews && stockNews.title && stockNews.link) {
-    const safeTitle = escapeHtml(stockNews.title);
-    newsPart = ` | 📰 <a href="${stockNews.link}">${safeTitle} 🔗</a>`;
-  }
+  const safeTitle = escapeHtml(newsObj.title);
+  const newsPart = ` | 📰 <a href="${newsObj.link}">${safeTitle} 🔗</a>`;
 
   return (
     `${rank}. <b>${sym}</b>${pickTag} ₹${ltp} (<b>${pctStr}</b>) | P:${prevClose} H:${high} L:${low}\n` +
@@ -697,7 +739,7 @@ function formatStockLine(stock, rank, analysis, newsMap) {
   );
 }
 
-async function buildTelegramMessages(stocks, prevStateMap = {}, label = DEFAULT_INDEX, maxLimit = DEFAULT_LIMIT, mode = "high", preMatchedNewsMap, budget) {
+async function buildTelegramMessages(stocks, prevStateMap = {}, alreadySentSet = new Set(), label = DEFAULT_INDEX, maxLimit = DEFAULT_LIMIT, mode = "high", preMatchedNewsMap, budget) {
   const timeIst = new Date().toLocaleString("en-IN", {
     timeZone: "Asia/Kolkata",
     hour: "2-digit",
@@ -708,35 +750,42 @@ async function buildTelegramMessages(stocks, prevStateMap = {}, label = DEFAULT_
   });
 
   const nextStateMap = { ...prevStateMap };
-  const qualified = [];
+  const candidates = [];
 
   for (const s of stocks) {
     const analysis = analyzeStock(s, prevStateMap[s.symbol]);
     nextStateMap[s.symbol] = { vol: analysis.vol, ltp: analysis.ltp };
+
+    if (alreadySentSet.has(s.symbol)) continue;
+
     if (analysis.isIntradayPick || analysis.isLongTermPick) {
-      qualified.push({ stock: s, analysis });
+      candidates.push({ stock: s, analysis });
     }
-    if (qualified.length >= maxLimit) break;
   }
 
-  const newsMap = new Map();
+  const qualifiedWithNews = [];
   let lookups = 0;
-  for (const { stock } of qualified) {
-    if (lookups >= MAX_NEWS_LOOKUPS_PER_RUN && !preMatchedNewsMap.has(stock.symbol)) continue;
-    if (!preMatchedNewsMap.has(stock.symbol)) lookups++;
-    const news = await fetchLatestStockNews(stock.symbol, stock.companyName, preMatchedNewsMap, budget);
-    if (news) {
-      newsMap.set(stock.symbol, news);
+
+  for (const item of candidates) {
+    if (qualifiedWithNews.length >= maxLimit) break;
+
+    const sym = item.stock.symbol;
+    if (lookups >= MAX_NEWS_LOOKUPS_PER_RUN && !preMatchedNewsMap.has(sym)) continue;
+    if (!preMatchedNewsMap.has(sym)) lookups++;
+
+    const newsObj = await fetchQualifyingStockNews(sym, item.stock.companyName, preMatchedNewsMap, budget);
+    if (newsObj && newsObj.title && newsObj.link) {
+      qualifiedWithNews.push({ ...item, newsObj });
     }
   }
 
   const isHigh = mode === "high";
   const mainHeader = isHigh
-    ? `🟢 <b>TOP HIGH 50 GAINERS (+%) — Intraday & Long [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`
-    : `🔴 <b>TOP LOW 50 DECREASERS (-%) — Intraday & Long [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
+    ? `🟢 <b>NEW TOP HIGH GAINERS (+%) — Fundamental News Only [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`
+    : `🔴 <b>NEW TOP LOW DECREASERS (-%) — Fundamental News Only [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
   const contHeader = isHigh
-    ? `🟢 <b>TOP HIGH GAINERS (Cont.)</b> • ${timeIst} IST\n\n`
-    : `🔴 <b>TOP LOW DECREASERS (Cont.)</b> • ${timeIst} IST\n\n`;
+    ? `🟢 <b>NEW TOP HIGH GAINERS (Cont.)</b> • ${timeIst} IST\n\n`
+    : `🔴 <b>NEW TOP LOW DECREASERS (Cont.)</b> • ${timeIst} IST\n\n`;
 
   const MAX_TG_CHARS = 3950;
   const messages = [];
@@ -751,15 +800,15 @@ async function buildTelegramMessages(stocks, prevStateMap = {}, label = DEFAULT_
     }
   };
 
-  if (qualified.length > 0) {
-    qualified.forEach(({ stock, analysis }, idx) => {
-      appendBlock(formatStockLine(stock, idx + 1, analysis, newsMap));
+  if (qualifiedWithNews.length > 0) {
+    qualifiedWithNews.forEach(({ stock, analysis, newsObj }, idx) => {
+      appendBlock(formatStockLine(stock, idx + 1, analysis, newsObj));
     });
   } else {
     appendBlock(
       isHigh
-        ? `⚪ No Top High (+%) stocks currently meet the <b>INTRADAY</b> or <b>LONG</b> criteria.`
-        : `⚪ No Top Low (-%) stocks currently meet the <b>INTRADAY</b> or <b>LONG</b> criteria.`
+        ? `⚪ No new Top High (+%) stocks with qualifying fundamental/order/result news.`
+        : `⚪ No new Top Low (-%) stocks with qualifying fundamental/order/result news.`
     );
   }
 
@@ -770,8 +819,8 @@ async function buildTelegramMessages(stocks, prevStateMap = {}, label = DEFAULT_
   return {
     messages,
     nextStateMap,
-    newsAttached: newsMap.size,
-    matchedCount: qualified.length
+    newlyAlertedSymbols: qualifiedWithNews.map((q) => q.stock.symbol),
+    matchedCount: qualifiedWithNews.length
   };
 }
 
@@ -805,10 +854,16 @@ export default {
       try {
         const indexName = url.searchParams.get("index") || DEFAULT_INDEX;
         const limit = Math.min(Number(url.searchParams.get("limit") || DEFAULT_LIMIT), 50);
-        const forcedMode = url.searchParams.get("mode"); // optional ?mode=high or ?mode=low
+        const forcedMode = url.searchParams.get("mode");
+        const resetSent = url.searchParams.get("reset") === "1";
         const mode = await resolveCycleMode(env, budget, forcedMode);
 
-        const { source, universeCount, stocks, preMatchedNewsMap } = await fetchSideMovers(env, indexName, mode, budget);
+        const [alreadySentSet, movers] = await Promise.all([
+          resetSent ? Promise.resolve(new Set()) : getAlreadySentSet(env, budget),
+          fetchSideMovers(env, indexName, mode, budget)
+        ]);
+
+        const { source, universeCount, stocks, preMatchedNewsMap } = movers;
 
         if (!stocks.length) {
           return Response.json({
@@ -826,9 +881,10 @@ export default {
           prevStateMap = (await env.MARKET_KV.get("prev_snap", "json")) || {};
         }
 
-        const { messages, nextStateMap, newsAttached, matchedCount } = await buildTelegramMessages(
+        const { messages, nextStateMap, newlyAlertedSymbols, matchedCount } = await buildTelegramMessages(
           stocks,
           prevStateMap,
+          alreadySentSet,
           source,
           limit,
           mode,
@@ -841,18 +897,26 @@ export default {
           await env.MARKET_KV.put("prev_snap", JSON.stringify(nextStateMap));
         }
 
-        const telegram = await sendTelegramMessages(env, messages, budget);
+        let telegram = [];
+        if (matchedCount > 0) {
+          telegram = await sendTelegramMessages(env, messages, budget);
+          for (const sym of newlyAlertedSymbols) {
+            alreadySentSet.add(sym);
+          }
+          await saveAlreadySentSet(env, alreadySentSet, budget);
+        }
+
         return Response.json({
           status: "ok",
-          version: "v23-5min-alternating-high50-low50",
-          cycleSlot: mode === "high" ? "First 2.5 min -> TOP HIGH 50 (+%)" : "Next 2.5 min -> TOP LOW 50 (-%)",
+          version: "v25-dedup-and-strict-fundamental-news",
           mode,
           source,
           nseUniverseScanned: universeCount,
-          matchedCount,
-          newsAttached,
+          alreadySentSkippedCount: alreadySentSet.size - newlyAlertedSymbols.length,
+          newlyMatchedCount: matchedCount,
+          newlyAlertedSymbols,
           subrequestsUsed: budget.used,
-          parts: messages.length,
+          parts: matchedCount > 0 ? messages.length : 0,
           telegram
         });
       } catch (err) {
@@ -862,11 +926,10 @@ export default {
 
     return Response.json({
       status: "ok",
-      version: "v23-5min-alternating-high50-low50",
-      schedulePlan: "5-min cycle: First 2.5 min TOP HIGH 50 (+%), Next 2.5 min TOP LOW 50 (-%)",
+      version: "v25-dedup-and-strict-fundamental-news",
       defaultIndex: DEFAULT_INDEX,
       defaultLimit: DEFAULT_LIMIT,
-      usage: "/send-now (or /send-now?mode=high | /send-now?mode=low)"
+      usage: "/send-now (optional: ?mode=high | ?mode=low | ?reset=1)"
     });
   },
 
@@ -878,7 +941,12 @@ export default {
         const budget = { used: 0, max: 34 };
         try {
           const mode = await resolveCycleMode(env, budget, null);
-          const { source, stocks, preMatchedNewsMap } = await fetchSideMovers(env, DEFAULT_INDEX, mode, budget);
+          const [alreadySentSet, movers] = await Promise.all([
+            getAlreadySentSet(env, budget),
+            fetchSideMovers(env, DEFAULT_INDEX, mode, budget)
+          ]);
+
+          const { source, stocks, preMatchedNewsMap } = movers;
 
           if (stocks.length) {
             let prevStateMap = {};
@@ -887,9 +955,10 @@ export default {
               prevStateMap = (await env.MARKET_KV.get("prev_snap", "json")) || {};
             }
 
-            const { messages, nextStateMap, matchedCount } = await buildTelegramMessages(
+            const { messages, nextStateMap, newlyAlertedSymbols, matchedCount } = await buildTelegramMessages(
               stocks,
               prevStateMap,
+              alreadySentSet,
               source,
               DEFAULT_LIMIT,
               mode,
@@ -904,6 +973,10 @@ export default {
 
             if (matchedCount > 0) {
               await sendTelegramMessages(env, messages, budget);
+              for (const sym of newlyAlertedSymbols) {
+                alreadySentSet.add(sym);
+              }
+              await saveAlreadySentSet(env, alreadySentSet, budget);
             }
           }
         } catch (err) {
