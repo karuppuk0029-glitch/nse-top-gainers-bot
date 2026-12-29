@@ -1,5 +1,5 @@
 const DEFAULT_INDEX = "NIFTY TOTAL MARKET";
-const DEFAULT_LIMIT = 30;
+const DEFAULT_LIMIT = 50;
 const HIGH_VOL_THRESHOLD = 500000;
 
 const BLOCKED_SERIES = new Set([
@@ -96,7 +96,44 @@ function extractCookies(response) {
     .join("; ");
 }
 
-async function fetchFromNSEIndices(maxCount, indexName = DEFAULT_INDEX) {
+function mapNSEItem(item) {
+  return {
+    symbol: item.symbol,
+    ltp: parseCleanNumber(item.lastPrice),
+    perChange: parseCleanNumber(item.pChange),
+    prev_price: parseCleanNumber(item.previousClose),
+    open_price: parseCleanNumber(item.open || item.lastPrice),
+    high_price: parseCleanNumber(item.dayHigh || item.lastPrice),
+    low_price: parseCleanNumber(item.dayLow || item.lastPrice),
+    trade_quantity: parseCleanNumber(item.totalTradedVolume),
+    yearHigh: parseCleanNumber(item.yearHigh),
+    yearLow: parseCleanNumber(item.yearLow),
+    perChange365d: parseCleanNumber(item.perChange365d),
+    trailingPE: 0,
+    marketCapCr: 0
+  };
+}
+
+function mapYahooQuote(q) {
+  return {
+    symbol: q.symbol.replace(/\.NS$/i, ""),
+    series: "EQ",
+    ltp: parseCleanNumber(q.regularMarketPrice),
+    perChange: parseCleanNumber(q.regularMarketChangePercent),
+    prev_price: parseCleanNumber(q.regularMarketPreviousClose),
+    open_price: parseCleanNumber(q.regularMarketOpen || q.regularMarketPrice),
+    high_price: parseCleanNumber(q.regularMarketDayHigh || q.regularMarketPrice),
+    low_price: parseCleanNumber(q.regularMarketDayLow || q.regularMarketPrice),
+    trade_quantity: parseCleanNumber(q.regularMarketVolume),
+    yearHigh: parseCleanNumber(q.fiftyTwoWeekHigh),
+    yearLow: parseCleanNumber(q.fiftyTwoWeekLow),
+    twoHundredDayAvg: parseCleanNumber(q.twoHundredDayAverage),
+    trailingPE: parseCleanNumber(q.trailingPE),
+    marketCapCr: parseCleanNumber(q.marketCap) / 10000000
+  };
+}
+
+async function fetchFromNSEIndices(indexName = DEFAULT_INDEX) {
   const warmUrl = new URL("/market-data/live-equity-market", `https://${NSE_HOST}`).toString();
   const warmRes = await fetch(warmUrl, {
     headers: {
@@ -121,116 +158,101 @@ async function fetchFromNSEIndices(maxCount, indexName = DEFAULT_INDEX) {
   if (!res.ok) throw new Error(`NSE 403/HTTP ${res.status}`);
 
   const json = await res.json();
-  const list = json?.data || [];
+  const list = (json?.data || [])
+    .filter((item) => item?.priority !== 1 && isAllowedEquity(item))
+    .map(mapNSEItem);
 
-  return list
-    .filter((item) => item?.priority !== 1 && isAllowedEquity(item) && parseCleanNumber(item.pChange) > 0)
-    .map((item) => ({
-      symbol: item.symbol,
-      ltp: parseCleanNumber(item.lastPrice),
-      perChange: parseCleanNumber(item.pChange),
-      prev_price: parseCleanNumber(item.previousClose),
-      open_price: parseCleanNumber(item.open || item.lastPrice),
-      high_price: parseCleanNumber(item.dayHigh || item.lastPrice),
-      low_price: parseCleanNumber(item.dayLow || item.lastPrice),
-      trade_quantity: parseCleanNumber(item.totalTradedVolume),
-      yearHigh: parseCleanNumber(item.yearHigh),
-      yearLow: parseCleanNumber(item.yearLow),
-      perChange365d: parseCleanNumber(item.perChange365d),
-      trailingPE: 0,
-      marketCapCr: 0
-    }))
-    .sort((a, b) => b.perChange - a.perChange)
-    .slice(0, maxCount);
+  const gainers = list
+    .filter((item) => item.perChange > 0)
+    .sort((a, b) => b.perChange - a.perChange);
+
+  const losers = list
+    .filter((item) => item.perChange < 0)
+    .sort((a, b) => a.perChange - b.perChange);
+
+  return { gainers, losers };
 }
 
-async function fetchFromYahooIndia(maxCount) {
-  const yahooUrl = new URL("/v1/finance/screener/predefined/saved", `https://${YAHOO_HOST}`);
-  yahooUrl.searchParams.set("formatted", "false");
-  yahooUrl.searchParams.set("lang", "en-IN");
-  yahooUrl.searchParams.set("region", "IN");
-  yahooUrl.searchParams.set("scrIds", "day_gainers_in");
-  yahooUrl.searchParams.set("count", "150");
+async function fetchYahooCustomScreener(sortType = "DESC", operator = "gt") {
+  const customUrl = new URL("/v1/finance/screener", `https://${YAHOO_HOST}`);
+  customUrl.searchParams.set("formatted", "false");
+  customUrl.searchParams.set("lang", "en-IN");
+  customUrl.searchParams.set("region", "IN");
 
-  const res = await fetch(yahooUrl.toString(), {
+  const res = await fetch(customUrl.toString(), {
+    method: "POST",
     headers: {
       "User-Agent": BROWSER_HEADERS["User-Agent"],
+      "Content-Type": "application/json",
       "Accept": "application/json"
-    }
+    },
+    body: JSON.stringify({
+      size: 100,
+      offset: 0,
+      sortField: "percentchange",
+      sortType,
+      quoteType: "EQUITY",
+      query: {
+        operator: "AND",
+        operands: [
+          { operator: "eq", operands: ["region", "in"] },
+          { operator: "eq", operands: ["exchange", "NSI"] },
+          { operator, operands: ["percentchange", 0] }
+        ]
+      }
+    })
   });
 
-  if (!res.ok) throw new Error(`Yahoo fallback HTTP ${res.status}`);
-
+  if (!res.ok) throw new Error(`Yahoo custom screener HTTP ${res.status}`);
   const json = await res.json();
-  let quotes = json?.finance?.result?.[0]?.quotes || [];
-
-  if (quotes.length < maxCount + 15) {
-    try {
-      const customUrl = new URL("/v1/finance/screener", `https://${YAHOO_HOST}`);
-      customUrl.searchParams.set("formatted", "false");
-      customUrl.searchParams.set("lang", "en-IN");
-      customUrl.searchParams.set("region", "IN");
-
-      const customRes = await fetch(customUrl.toString(), {
-        method: "POST",
-        headers: {
-          "User-Agent": BROWSER_HEADERS["User-Agent"],
-          "Content-Type": "application/json",
-          "Accept": "application/json"
-        },
-        body: JSON.stringify({
-          size: 100,
-          offset: 0,
-          sortField: "percentchange",
-          sortType: "DESC",
-          quoteType: "EQUITY",
-          query: {
-            operator: "AND",
-            operands: [
-              { operator: "eq", operands: ["region", "in"] },
-              { operator: "eq", operands: ["exchange", "NSI"] },
-              { operator: "gt", operands: ["percentchange", 0] }
-            ]
-          }
-        })
-      });
-
-      if (customRes.ok) {
-        const customJson = await customRes.json();
-        const customQuotes = customJson?.finance?.result?.[0]?.quotes || [];
-        if (customQuotes.length > quotes.length) {
-          quotes = customQuotes;
-        }
-      }
-    } catch (e) {
-      console.warn("Custom Yahoo screener fallback skipped:", e.message);
-    }
-  }
+  const quotes = json?.finance?.result?.[0]?.quotes || [];
 
   return quotes
     .filter((q) => String(q?.symbol || "").endsWith(".NS"))
-    .map((q) => ({
-      symbol: q.symbol.replace(/\.NS$/i, ""),
-      series: "EQ",
-      ltp: parseCleanNumber(q.regularMarketPrice),
-      perChange: parseCleanNumber(q.regularMarketChangePercent),
-      prev_price: parseCleanNumber(q.regularMarketPreviousClose),
-      open_price: parseCleanNumber(q.regularMarketOpen || q.regularMarketPrice),
-      high_price: parseCleanNumber(q.regularMarketDayHigh || q.regularMarketPrice),
-      low_price: parseCleanNumber(q.regularMarketDayLow || q.regularMarketPrice),
-      trade_quantity: parseCleanNumber(q.regularMarketVolume),
-      yearHigh: parseCleanNumber(q.fiftyTwoWeekHigh),
-      yearLow: parseCleanNumber(q.fiftyTwoWeekLow),
-      twoHundredDayAvg: parseCleanNumber(q.twoHundredDayAverage),
-      trailingPE: parseCleanNumber(q.trailingPE),
-      marketCapCr: parseCleanNumber(q.marketCap) / 10000000
-    }))
-    .filter((item) => isAllowedEquity(item) && item.perChange > 0)
-    .sort((a, b) => b.perChange - a.perChange)
-    .slice(0, maxCount);
+    .map(mapYahooQuote)
+    .filter((item) => isAllowedEquity(item));
 }
 
-// Always returns a clickable news link + short headline (Google News India RSS -> Yahoo Search -> Guaranteed NSE/News Search link)
+async function fetchFromYahooIndia() {
+  const [gainersRes, losersRes] = await Promise.allSettled([
+    fetchYahooCustomScreener("DESC", "gt"),
+    fetchYahooCustomScreener("ASC", "lt")
+  ]);
+
+  let gainers = gainersRes.status === "fulfilled" ? gainersRes.value : [];
+  let losers = losersRes.status === "fulfilled" ? losersRes.value : [];
+
+  if (!gainers.length) {
+    const yahooUrl = new URL("/v1/finance/screener/predefined/saved", `https://${YAHOO_HOST}`);
+    yahooUrl.searchParams.set("formatted", "false");
+    yahooUrl.searchParams.set("lang", "en-IN");
+    yahooUrl.searchParams.set("region", "IN");
+    yahooUrl.searchParams.set("scrIds", "day_gainers_in");
+    yahooUrl.searchParams.set("count", "150");
+
+    const res = await fetch(yahooUrl.toString(), {
+      headers: {
+        "User-Agent": BROWSER_HEADERS["User-Agent"],
+        "Accept": "application/json"
+      }
+    });
+
+    if (res.ok) {
+      const json = await res.json();
+      const quotes = json?.finance?.result?.[0]?.quotes || [];
+      gainers = quotes
+        .filter((q) => String(q?.symbol || "").endsWith(".NS"))
+        .map(mapYahooQuote)
+        .filter((item) => isAllowedEquity(item) && item.perChange > 0);
+    }
+  }
+
+  gainers.sort((a, b) => b.perChange - a.perChange);
+  losers.sort((a, b) => a.perChange - b.perChange);
+
+  return { gainers, losers };
+}
+
 async function fetchLatestStockNews(symbol) {
   const fallbackSearchUrl = new URL("/search", `https://${GOOGLE_NEWS_HOST}`);
   fallbackSearchUrl.searchParams.set("q", `${symbol} NSE share news`);
@@ -238,7 +260,6 @@ async function fetchLatestStockNews(symbol) {
   fallbackSearchUrl.searchParams.set("gl", "IN");
   fallbackSearchUrl.searchParams.set("ceid", "IN:en");
 
-  // 1. Try Google News India RSS feed (reliable for Indian NSE stocks)
   try {
     const rssUrl = new URL("/rss/search", `https://${GOOGLE_NEWS_HOST}`);
     rssUrl.searchParams.set("q", `${symbol} NSE stock`);
@@ -274,7 +295,6 @@ async function fetchLatestStockNews(symbol) {
     // Fall through to Yahoo search
   }
 
-  // 2. Try Yahoo Finance Search API
   try {
     const searchUrl = new URL("/v1/finance/search", `https://${YAHOO_HOST}`);
     searchUrl.searchParams.set("q", `${symbol}.NS`);
@@ -301,27 +321,27 @@ async function fetchLatestStockNews(symbol) {
     // Fall through to guaranteed link
   }
 
-  // 3. Always return a clickable Google News search link so 🔗 is never missing
   return { title: `${symbol} News`, link: fallbackSearchUrl.toString() };
 }
 
-async function fetchTopGainers(maxCount = DEFAULT_LIMIT, indexName = DEFAULT_INDEX) {
+async function fetchMarketMovers(indexName = DEFAULT_INDEX) {
   try {
-    const nseList = await fetchFromNSEIndices(maxCount, indexName);
-    if (nseList.length > 0) {
-      return { source: `NSE ${indexName}`, gainers: nseList };
+    const nseData = await fetchFromNSEIndices(indexName);
+    if (nseData.gainers.length > 0 || nseData.losers.length > 0) {
+      return { source: `NSE ${indexName}`, gainers: nseData.gainers, losers: nseData.losers };
     }
   } catch (err) {
     console.warn("Primary NSE blocked/failed, switching to Yahoo fallback:", err.message);
   }
 
-  const fallbackList = await fetchFromYahooIndia(maxCount);
-  return { source: "NSE via Yahoo Feed", gainers: fallbackList };
+  const fallbackData = await fetchFromYahooIndia();
+  return { source: "NSE via Yahoo Feed", gainers: fallbackData.gainers, losers: fallbackData.losers };
 }
 
 function analyzeStock(stock, prevSnap) {
   const ltp = parseCleanNumber(stock.ltp);
   const pct = parseCleanNumber(stock.perChange);
+  const absPct = Math.abs(pct);
   const open = parseCleanNumber(stock.open_price || ltp);
   const high = parseCleanNumber(stock.high_price || ltp);
   const low = parseCleanNumber(stock.low_price || ltp);
@@ -344,21 +364,22 @@ function analyzeStock(stock, prevSnap) {
     if (priceUp && deltaVol > 0) {
       flowStatus = `Buy▲🟢(+${formatIndianVol(deltaVol)}) Sell▼🔴`;
     } else if (!priceUp && deltaVol > 0) {
-      flowStatus = `Sell▲🔴(+${formatIndianVol(deltaVol)}) Buy▼🔴`;
+      flowStatus = `Buy▼🔴 Sell▲🟢(+${formatIndianVol(deltaVol)})`;
     } else {
-      flowStatus = isBuyDominant ? "Buy▲🟢 Sell▼🔴" : "Sell▲🔴 Buy▼🔴";
+      flowStatus = isBuyDominant ? "Buy▲🟢 Sell▼🔴" : "Buy▼🔴 Sell▲🟢";
     }
   } else {
-    flowStatus = isBuyDominant ? "Buy▲🟢 Sell▼🔴" : "Sell▲🔴 Buy▼🔴";
+    flowStatus = isBuyDominant ? "Buy▲🟢 Sell▼🔴" : "Buy▼🔴 Sell▲🟢";
   }
 
+  const isStrongIntradayMove = pct >= 0 ? buyRatio >= 0.60 : buyRatio <= 0.40;
   const isIntradayPick =
     ltp >= 100 &&
     ltp <= 1500 &&
     isHighVol &&
-    buyRatio >= 0.60 &&
-    pct >= 5.0 &&
-    pct <= 16.0;
+    isStrongIntradayMove &&
+    absPct >= 5.0 &&
+    absPct <= 16.0;
 
   const yearHigh = parseCleanNumber(stock.yearHigh);
   const twoHundredDMA = parseCleanNumber(stock.twoHundredDayAvg);
@@ -383,7 +404,38 @@ function analyzeStock(stock, prevSnap) {
   return { vol, volBadge, flowStatus, ltp, isIntradayPick, isLongTermPick };
 }
 
-async function buildSingleMessage(gainers, prevStateMap = {}, label = DEFAULT_INDEX) {
+function formatStockLine(stock, rank, analysis, newsMap) {
+  const sym = escapeHtml(stock.symbol);
+  const ltp = parseCleanNumber(stock.ltp).toFixed(2);
+  const rawPct = parseCleanNumber(stock.perChange);
+  const pctStr = rawPct >= 0 ? `+${rawPct.toFixed(2)}%` : `${rawPct.toFixed(2)}%`;
+  const prevClose = parseCleanNumber(stock.prev_price).toFixed(2);
+  const high = parseCleanNumber(stock.high_price || stock.ltp).toFixed(2);
+  const low = parseCleanNumber(stock.low_price || stock.ltp).toFixed(2);
+
+  let pickTag = "";
+  if (analysis.isIntradayPick && analysis.isLongTermPick) {
+    pickTag = " ⭐<b>INTRA+LONG</b>";
+  } else if (analysis.isIntradayPick) {
+    pickTag = " ⭐<b>INTRADAY</b>";
+  } else if (analysis.isLongTermPick) {
+    pickTag = " 🏛️<b>LONG</b>";
+  }
+
+  let newsPart = "";
+  const stockNews = newsMap.get(stock.symbol);
+  if (stockNews && stockNews.title && stockNews.link) {
+    const safeTitle = escapeHtml(stockNews.title);
+    newsPart = ` | 📰 <a href="${stockNews.link}">${safeTitle} 🔗</a>`;
+  }
+
+  return (
+    `${rank}. <b>${sym}</b>${pickTag} ₹${ltp} (<b>${pctStr}</b>) | P:${prevClose} H:${high} L:${low}\n` +
+    `   Vol:${formatIndianVol(analysis.vol)}${analysis.volBadge} | ${analysis.flowStatus}${newsPart}\n`
+  );
+}
+
+async function buildSingleMessage(gainers, losers, prevStateMap = {}, label = DEFAULT_INDEX, maxLimit = DEFAULT_LIMIT) {
   const timeIst = new Date().toLocaleString("en-IN", {
     timeZone: "Asia/Kolkata",
     hour: "2-digit",
@@ -394,23 +446,30 @@ async function buildSingleMessage(gainers, prevStateMap = {}, label = DEFAULT_IN
   });
 
   const nextStateMap = {};
-  const analyzedItems = [];
-  const newsTargets = [];
+  const perSideLimit = Math.max(5, Math.floor(maxLimit / 2));
 
-  gainers.forEach((s, idx) => {
-    const rank = idx + 1;
-    const analysis = analyzeStock(s, prevStateMap[s.symbol]);
-    nextStateMap[s.symbol] = { vol: analysis.vol, ltp: analysis.ltp };
-    analyzedItems.push({ stock: s, rank, analysis });
-
-    if ((analysis.isIntradayPick || analysis.isLongTermPick) && newsTargets.length < 6) {
-      newsTargets.push(s.symbol);
+  const filterQualified = (list) => {
+    const qualified = [];
+    for (const s of list) {
+      const analysis = analyzeStock(s, prevStateMap[s.symbol]);
+      nextStateMap[s.symbol] = { vol: analysis.vol, ltp: analysis.ltp };
+      if (analysis.isIntradayPick || analysis.isLongTermPick) {
+        qualified.push({ stock: s, analysis });
+      }
+      if (qualified.length >= perSideLimit) break;
     }
-  });
+    return qualified;
+  };
+
+  const qualifiedGainers = filterQualified(gainers);
+  const qualifiedLosers = filterQualified(losers);
+
+  const allTargets = [...qualifiedGainers, ...qualifiedLosers].map((item) => item.stock.symbol);
+  const uniqueSymbols = [...new Set(allTargets)].slice(0, 25);
 
   const newsMap = new Map();
   const newsResults = await Promise.all(
-    newsTargets.map(async (sym) => ({
+    uniqueSymbols.map(async (sym) => ({
       symbol: sym,
       news: await fetchLatestStockNews(sym)
     }))
@@ -421,45 +480,45 @@ async function buildSingleMessage(gainers, prevStateMap = {}, label = DEFAULT_IN
     }
   }
 
-  const header = `🟢 <b>NSE Top 1–${gainers.length} Gainers [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
+  const header = `📊 <b>NSE Intraday & Long-Term Movers [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
   const maxBodyChars = 4080 - header.length;
-
   let body = "";
-  for (const { stock: s, rank, analysis } of analyzedItems) {
-    const sym = escapeHtml(s.symbol);
-    const ltp = parseCleanNumber(s.ltp).toFixed(2);
-    const pct = parseCleanNumber(s.perChange).toFixed(2);
-    const prevClose = parseCleanNumber(s.prev_price).toFixed(2);
-    const high = parseCleanNumber(s.high_price || s.ltp).toFixed(2);
-    const low = parseCleanNumber(s.low_price || s.ltp).toFixed(2);
 
-    let pickTag = "";
-    if (analysis.isIntradayPick && analysis.isLongTermPick) {
-      pickTag = " ⭐<b>INTRA+LONG</b>";
-    } else if (analysis.isIntradayPick) {
-      pickTag = " ⭐<b>INTRADAY</b>";
-    } else if (analysis.isLongTermPick) {
-      pickTag = " 🏛️<b>LONG</b>";
+  if (qualifiedGainers.length > 0) {
+    body += `🟢 <b>TOP GAINERS (+%)</b>\n`;
+    qualifiedGainers.forEach(({ stock, analysis }, idx) => {
+      const line = formatStockLine(stock, idx + 1, analysis, newsMap);
+      if (body.length + line.length <= maxBodyChars) {
+        body += line;
+      }
+    });
+  }
+
+  if (qualifiedLosers.length > 0) {
+    const sectionHeader = qualifiedGainers.length > 0 ? `\n🔴 <b>TOP DECREASERS (-%)</b>\n` : `🔴 <b>TOP DECREASERS (-%)</b>\n`;
+    if (body.length + sectionHeader.length <= maxBodyChars) {
+      body += sectionHeader;
     }
+    qualifiedLosers.forEach(({ stock, analysis }, idx) => {
+      const line = formatStockLine(stock, idx + 1, analysis, newsMap);
+      if (body.length + line.length <= maxBodyChars) {
+        body += line;
+      }
+    });
+  }
 
-    let newsPart = "";
-    const stockNews = newsMap.get(s.symbol);
-    if (stockNews && stockNews.title && stockNews.link) {
-      const safeTitle = escapeHtml(stockNews.title);
-      newsPart = ` | 📰 <a href="${stockNews.link}">${safeTitle} 🔗</a>`;
-    }
-
-    const line =
-      `${rank}. <b>${sym}</b>${pickTag} ₹${ltp} (<b>+${pct}%</b>) | P:${prevClose} H:${high} L:${low}\n` +
-      `   Vol:${formatIndianVol(analysis.vol)}${analysis.volBadge} | ${analysis.flowStatus}${newsPart}\n`;
-
-    if (body.length + line.length <= maxBodyChars) {
-      body += line;
-    }
+  if (!qualifiedGainers.length && !qualifiedLosers.length) {
+    body = `⚪ No stocks currently meet the <b>INTRADAY</b> or <b>LONG</b> criteria.`;
   }
 
   const fullText = (header + body).slice(0, 4090);
-  return { messages: [fullText], nextStateMap, newsAttached: newsMap.size };
+  return {
+    messages: [fullText],
+    nextStateMap,
+    newsAttached: newsMap.size,
+    gainersCount: qualifiedGainers.length,
+    losersCount: qualifiedLosers.length
+  };
 }
 
 async function sendTelegramMessages(env, messages) {
@@ -489,15 +548,21 @@ export default {
     if (url.pathname === "/send-now") {
       try {
         const indexName = url.searchParams.get("index") || DEFAULT_INDEX;
-        const limit = Math.min(Number(url.searchParams.get("limit") || DEFAULT_LIMIT), 35);
-        const { source, gainers } = await fetchTopGainers(limit, indexName);
+        const limit = Math.min(Number(url.searchParams.get("limit") || DEFAULT_LIMIT), 50);
+        const { source, gainers, losers } = await fetchMarketMovers(indexName);
 
-        if (!gainers.length) {
-          return Response.json({ status: "empty", source, message: "No clean EQ gainers returned" });
+        if (!gainers.length && !losers.length) {
+          return Response.json({ status: "empty", source, message: "No clean EQ movers returned" });
         }
 
         const prevStateMap = env.MARKET_KV ? (await env.MARKET_KV.get("prev_snap", "json")) || {} : {};
-        const { messages, nextStateMap, newsAttached } = await buildSingleMessage(gainers, prevStateMap, source);
+        const { messages, nextStateMap, newsAttached, gainersCount, losersCount } = await buildSingleMessage(
+          gainers,
+          losers,
+          prevStateMap,
+          source,
+          limit
+        );
 
         if (env.MARKET_KV) {
           await env.MARKET_KV.put("prev_snap", JSON.stringify(nextStateMap));
@@ -506,9 +571,10 @@ export default {
         const telegram = await sendTelegramMessages(env, messages);
         return Response.json({
           status: "ok",
-          version: "v12-google-news-links",
+          version: "v15-buy-left-sell-right-colors",
           source,
-          count: gainers.length,
+          gainersMatched: gainersCount,
+          losersMatched: losersCount,
           newsAttached,
           parts: messages.length,
           telegram
@@ -520,7 +586,7 @@ export default {
 
     return Response.json({
       status: "ok",
-      version: "v12-google-news-links",
+      version: "v15-buy-left-sell-right-colors",
       defaultIndex: DEFAULT_INDEX,
       defaultLimit: DEFAULT_LIMIT,
       usage: "/send-now"
@@ -533,16 +599,24 @@ export default {
     ctx.waitUntil(
       (async () => {
         try {
-          const { source, gainers } = await fetchTopGainers(DEFAULT_LIMIT, DEFAULT_INDEX);
-          if (gainers.length) {
+          const { source, gainers, losers } = await fetchMarketMovers(DEFAULT_INDEX);
+          if (gainers.length || losers.length) {
             const prevStateMap = env.MARKET_KV ? (await env.MARKET_KV.get("prev_snap", "json")) || {} : {};
-            const { messages, nextStateMap } = await buildSingleMessage(gainers, prevStateMap, source);
+            const { messages, nextStateMap, gainersCount, losersCount } = await buildSingleMessage(
+              gainers,
+              losers,
+              prevStateMap,
+              source,
+              DEFAULT_LIMIT
+            );
 
             if (env.MARKET_KV) {
               await env.MARKET_KV.put("prev_snap", JSON.stringify(nextStateMap));
             }
 
-            await sendTelegramMessages(env, messages);
+            if (gainersCount > 0 || losersCount > 0) {
+              await sendTelegramMessages(env, messages);
+            }
           }
         } catch (err) {
           console.error("Cron run failed:", err);
