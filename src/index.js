@@ -392,30 +392,46 @@ async function fetchFromNSEIndices(indexName = DEFAULT_INDEX, budget) {
     .map(mapNSEItem);
 }
 
-async function fetchYahooDayGainers(budget) {
-  if (budget.used >= budget.max) return [];
-  budget.used++;
-  const yahooUrl = new URL("/v1/finance/screener/predefined/saved", `https://${YAHOO_HOST}`);
-  yahooUrl.searchParams.set("formatted", "false");
-  yahooUrl.searchParams.set("lang", "en-IN");
-  yahooUrl.searchParams.set("region", "IN");
-  yahooUrl.searchParams.set("scrIds", "day_gainers_in");
-  yahooUrl.searchParams.set("count", "150");
+async function fetchYahooFallbackPool(budget) {
+  const scrIds = ["most_actives_in", "day_gainers_in"];
+  const results = await Promise.allSettled(
+    scrIds.map(async (scrId) => {
+      if (budget.used >= budget.max) return [];
+      budget.used++;
+      const yahooUrl = new URL("/v1/finance/screener/predefined/saved", `https://${YAHOO_HOST}`);
+      yahooUrl.searchParams.set("formatted", "false");
+      yahooUrl.searchParams.set("lang", "en-IN");
+      yahooUrl.searchParams.set("region", "IN");
+      yahooUrl.searchParams.set("scrIds", scrId);
+      yahooUrl.searchParams.set("count", "200");
 
-  const res = await fetch(yahooUrl.toString(), {
-    headers: {
-      "User-Agent": BROWSER_HEADERS["User-Agent"],
-      "Accept": "application/json"
+      const res = await fetch(yahooUrl.toString(), {
+        headers: {
+          "User-Agent": BROWSER_HEADERS["User-Agent"],
+          "Accept": "application/json"
+        }
+      });
+
+      if (!res.ok) return [];
+      const json = await res.json();
+      const quotes = json?.finance?.result?.[0]?.quotes || [];
+      return quotes
+        .filter((q) => String(q?.symbol || "").endsWith(".NS"))
+        .map(mapYahooQuote)
+        .filter((item) => isAllowedEquity(item));
+    })
+  );
+
+  const merged = new Map();
+  for (const r of results) {
+    if (r.status !== "fulfilled") continue;
+    for (const item of r.value) {
+      if (!merged.has(item.symbol)) {
+        merged.set(item.symbol, item);
+      }
     }
-  });
-
-  if (!res.ok) return [];
-  const json = await res.json();
-  const quotes = json?.finance?.result?.[0]?.quotes || [];
-  return quotes
-    .filter((q) => String(q?.symbol || "").endsWith(".NS"))
-    .map(mapYahooQuote)
-    .filter((item) => isAllowedEquity(item));
+  }
+  return Array.from(merged.values());
 }
 
 async function fetchLatestStockNews(symbol, companyName, preMatchedNewsMap, budget) {
@@ -528,8 +544,8 @@ async function fetchTopGainers(env, indexName = DEFAULT_INDEX, budget) {
       } catch (err) {
         console.warn("Primary NSE index fetch failed, using Yahoo fallback:", err.message);
       }
-      const yahooList = await fetchYahooDayGainers(budget);
-      return { items: yahooList, baseLabel: "NSE via Yahoo Feed" };
+      const yahooList = await fetchYahooFallbackPool(budget);
+      return { items: yahooList, baseLabel: "NSE via Yahoo Active Feed" };
     })()
   ]);
 
@@ -559,7 +575,7 @@ async function fetchTopGainers(env, indexName = DEFAULT_INDEX, budget) {
 
   const allItems = Array.from(mergedMap.values());
   const stocks = allItems
-    .filter((item) => item.perChange > 0 && item.perChange <= 5.0)
+    .filter((item) => item.perChange >= 1.0 && item.perChange <= 5.0)
     .sort((a, b) => b.perChange - a.perChange);
 
   const universeCount = allEquities.length || allItems.length;
@@ -615,7 +631,7 @@ function analyzeStock(stock, prevSnap) {
     ltp <= 1500 &&
     isHighVol &&
     isStrongIntradayMove &&
-    pct > 0 &&
+    pct >= 1.0 &&
     pct <= 5.0;
 
   const yearHigh = parseCleanNumber(stock.yearHigh);
@@ -634,7 +650,7 @@ function analyzeStock(stock, prevSnap) {
 
   const isLongTermPick =
     ltp >= 100 &&
-    pct > 0 &&
+    pct >= 1.0 &&
     pct <= 5.0 &&
     isHighVol &&
     aboveLongTrend &&
@@ -711,8 +727,8 @@ async function buildTelegramMessages(stocks, prevStateMap = {}, label = DEFAULT_
     }
   }
 
-  const mainHeader = `🟢 <b>TOP HIGH 50 GAINERS (Up to +5%) — Intraday & Long [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
-  const contHeader = `🟢 <b>TOP HIGH GAINERS (Cont.)</b> • ${timeIst} IST\n\n`;
+  const mainHeader = `🟢 <b>TOP HIGH 1–50 GAINERS (+1.0% to +5.0%) — Intraday & Long [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
+  const contHeader = `🟢 <b>TOP HIGH 1–50 GAINERS (Cont.)</b> • ${timeIst} IST\n\n`;
 
   const MAX_TG_CHARS = 3950;
   const messages = [];
@@ -732,7 +748,7 @@ async function buildTelegramMessages(stocks, prevStateMap = {}, label = DEFAULT_
       appendBlock(formatStockLine(stock, idx + 1, analysis, newsMap));
     });
   } else {
-    appendBlock(`⚪ No Top High (0% to +5%) stocks currently meet the <b>INTRADAY</b> or <b>LONG</b> criteria.`);
+    appendBlock(`⚪ No Top High (+1.0% to +5.0%) stocks currently meet the <b>INTRADAY</b> or <b>LONG</b> criteria.`);
   }
 
   if (currentMsg.trim().length > 0) {
@@ -784,10 +800,10 @@ export default {
           return Response.json({
             status: "empty",
             mode: "high",
-            maxGainPct: 5.0,
+            gainRangePct: "1.0% to 5.0%",
             source,
             subrequestsUsed: budget.used,
-            message: "No clean EQ gainers (up to +5%) returned"
+            message: "No clean EQ gainers (+1.0% to +5.0%) returned"
           });
         }
 
@@ -814,9 +830,9 @@ export default {
         const telegram = await sendTelegramMessages(env, messages, budget);
         return Response.json({
           status: "ok",
-          version: "v26-top-gainers-max5pct-with-below-pct",
+          version: "v28-top-high-1to50-gain-1to5pct-below-pct",
           mode: "high",
-          maxGainPct: 5.0,
+          gainRangePct: "1.0% to 5.0%",
           source,
           nseUniverseScanned: universeCount,
           matchedCount,
@@ -832,8 +848,8 @@ export default {
 
     return Response.json({
       status: "ok",
-      version: "v26-top-gainers-max5pct-with-below-pct",
-      mode: "TOP HIGH GAINERS (0% TO +5% MAX) ONLY",
+      version: "v28-top-high-1to50-gain-1to5pct-below-pct",
+      mode: "TOP HIGH 1–50 GAINERS (+1.0% TO +5.0%)",
       defaultIndex: DEFAULT_INDEX,
       defaultLimit: DEFAULT_LIMIT,
       usage: "/send-now"
