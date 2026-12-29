@@ -490,7 +490,7 @@ async function fetchLatestStockNews(symbol, companyName, preMatchedNewsMap, budg
         if (itemMatch) {
           const block = itemMatch[1];
           const titleMatch = block.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
-          const linkMatch = block.match(/<link>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/link>/i);
+          const linkMatch = block.match(/<link>([\s\S]*?)<\/link>/i);
           if (titleMatch && linkMatch) {
             const cleanTitle = decodeXmlEntities(titleMatch[1]).replace(/\s+-\s+[^-]+$/, "").trim();
             let cleanLink = decodeXmlEntities(linkMatch[1]).trim();
@@ -559,7 +559,7 @@ async function fetchTopGainers(env, indexName = DEFAULT_INDEX, budget) {
 
   const allItems = Array.from(mergedMap.values());
   const stocks = allItems
-    .filter((item) => item.perChange > 0)
+    .filter((item) => item.perChange > 0 && item.perChange <= 5.0)
     .sort((a, b) => b.perChange - a.perChange);
 
   const universeCount = allEquities.length || allItems.length;
@@ -615,8 +615,8 @@ function analyzeStock(stock, prevSnap) {
     ltp <= 1500 &&
     isHighVol &&
     isStrongIntradayMove &&
-    pct >= 5.0 &&
-    pct <= 16.0;
+    pct > 0 &&
+    pct <= 5.0;
 
   const yearHigh = parseCleanNumber(stock.yearHigh);
   const twoHundredDMA = parseCleanNumber(stock.twoHundredDayAvg);
@@ -634,6 +634,8 @@ function analyzeStock(stock, prevSnap) {
 
   const isLongTermPick =
     ltp >= 100 &&
+    pct > 0 &&
+    pct <= 5.0 &&
     isHighVol &&
     aboveLongTrend &&
     healthyFundamentals;
@@ -709,7 +711,7 @@ async function buildTelegramMessages(stocks, prevStateMap = {}, label = DEFAULT_
     }
   }
 
-  const mainHeader = `🟢 <b>TOP HIGH 50 GAINERS (+%) — Intraday & Long [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
+  const mainHeader = `🟢 <b>TOP HIGH 50 GAINERS (Up to +5%) — Intraday & Long [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
   const contHeader = `🟢 <b>TOP HIGH GAINERS (Cont.)</b> • ${timeIst} IST\n\n`;
 
   const MAX_TG_CHARS = 3950;
@@ -730,7 +732,7 @@ async function buildTelegramMessages(stocks, prevStateMap = {}, label = DEFAULT_
       appendBlock(formatStockLine(stock, idx + 1, analysis, newsMap));
     });
   } else {
-    appendBlock(`⚪ No Top High (+%) stocks currently meet the <b>INTRADAY</b> or <b>LONG</b> criteria.`);
+    appendBlock(`⚪ No Top High (0% to +5%) stocks currently meet the <b>INTRADAY</b> or <b>LONG</b> criteria.`);
   }
 
   if (currentMsg.trim().length > 0) {
@@ -782,9 +784,10 @@ export default {
           return Response.json({
             status: "empty",
             mode: "high",
+            maxGainPct: 5.0,
             source,
             subrequestsUsed: budget.used,
-            message: "No clean EQ gainers returned"
+            message: "No clean EQ gainers (up to +5%) returned"
           });
         }
 
@@ -811,8 +814,9 @@ export default {
         const telegram = await sendTelegramMessages(env, messages, budget);
         return Response.json({
           status: "ok",
-          version: "v24-top-gainers-only-with-below-pct",
+          version: "v26-top-gainers-max5pct-with-below-pct",
           mode: "high",
+          maxGainPct: 5.0,
           source,
           nseUniverseScanned: universeCount,
           matchedCount,
@@ -828,8 +832,8 @@ export default {
 
     return Response.json({
       status: "ok",
-      version: "v24-top-gainers-only-with-below-pct",
-      mode: "TOP HIGH GAINERS (+%) ONLY",
+      version: "v26-top-gainers-max5pct-with-below-pct",
+      mode: "TOP HIGH GAINERS (0% TO +5% MAX) ONLY",
       defaultIndex: DEFAULT_INDEX,
       defaultLimit: DEFAULT_LIMIT,
       usage: "/send-now"
