@@ -27,13 +27,18 @@ const GLOBAL_MARKET_RSS_FEEDS = [
 // Positive fundamental catalyst keywords (orders, contracts, profits, dividends, investments, approvals)
 const GOOD_NEWS_REGEX = /\b(order|orders|contract|contracts|bagged|bags|wins|won|awarded|l1|lowest bidder|deal|mou|agreement|tie-up|partnership|joint venture|jv|dividend|bonus|split|buyback|profit|pat|ebitda|revenue|growth|surge in profit|results|q1|q2|q3|q4|fy26|fy27|infuses|infusion|invests|investment|funding|raises|fundraise|stake|acquires|acquisition|merger|approval|approves|approved|nod|clearance|usfda|launch|launches|expansion|commissioning|commissioned|allotment|f&o|inclusion|crosses|milestone|record)\b/i;
 
-// Reject generic price-chasing or negative headlines
-const NOISE_OR_BAD_NEWS_REGEX = /\b(shares rise|shares jump|shares surge|shares gain|shares rally|shares soar|stock rises|stock jumps|stock surges|hits upper circuit|hit upper circuit|hits \d+%|why .* jumped|why .* rose|trading window|loss|losses|slump|slumps|plunge|plunges|falls|drop|drops|decline|penalty|fine|raid|fraud|default|downgrade|resigns|resignation)\b/i;
+// Reject generic price-chasing, routine compliance filings, or negative headlines
+const NOISE_OR_BAD_NEWS_REGEX = /\b(shares rise|shares jump|shares surge|shares gain|shares rally|shares soar|stock rises|stock jumps|stock surges|hits upper circuit|hit upper circuit|hits \d+%|why .* jumped|why .* rose|trading window|submits|submission|certificate|compliance|closure of trading|loss|losses|slump|slumps|plunge|plunges|falls|drop|drops|decline|penalty|fine|raid|fraud|default|downgrade|resigns|resignation)\b/i;
 
-function isFundamentalGoodNews(title) {
+function isFundamentalGoodNews(title, symbol = "") {
   const text = String(title || "").trim();
   if (!text) return false;
   if (NOISE_OR_BAD_NEWS_REGEX.test(text)) return false;
+  // Reject headlines explicitly tagged with a different NSE ticker like (NSE:OTHER)
+  const tickerMatch = text.match(/\(NSE:([A-Z0-9&-]+)\)/i);
+  if (tickerMatch && symbol && tickerMatch[1].toUpperCase() !== symbol.toUpperCase()) {
+    return false;
+  }
   return GOOD_NEWS_REGEX.test(text);
 }
 
@@ -96,7 +101,7 @@ function isAllowedEquity(item) {
 function getTodayISTKey() {
   const now = new Date();
   const istString = now.toLocaleString("en-CA", { timeZone: "Asia/Kolkata" });
-  return `sent_good_news_${istString.slice(0, 10)}`;
+  return `sent_good_news_5max_${istString.slice(0, 10)}`;
 }
 
 function isMarketOpenIST() {
@@ -233,7 +238,7 @@ async function getAllNseEquities(env, budget) {
 }
 
 async function scanGlobalRssForGoodNews(allEquities, env, budget) {
-  const cacheKey = "global_rss_good_news_v1";
+  const cacheKey = "global_rss_good_news_v2";
   const cached = await getCachedJson(env, cacheKey, budget);
   if (cached && Array.isArray(cached.hits)) {
     return cached.hits;
@@ -294,7 +299,7 @@ async function scanGlobalRssForGoodNews(allEquities, env, budget) {
 
       const tokens = article.title.match(/\b[A-Z]{3,15}\b/g) || [];
       for (const tok of tokens) {
-        if (symbolMap.has(tok) && !matchedMap.has(tok)) {
+        if (symbolMap.has(tok) && !matchedMap.has(tok) && isFundamentalGoodNews(article.title, tok)) {
           const shortTitle = article.title.length > 42 ? `${article.title.slice(0, 39)}...` : article.title;
           matchedMap.set(tok, { symbol: tok, title: shortTitle, link: article.link });
         }
@@ -302,7 +307,7 @@ async function scanGlobalRssForGoodNews(allEquities, env, budget) {
 
       for (const entry of nameEntries) {
         if (matchedMap.has(entry.symbol)) continue;
-        if (upperTitle.includes(entry.upperName)) {
+        if (upperTitle.includes(entry.upperName) && isFundamentalGoodNews(article.title, entry.symbol)) {
           const shortTitle = article.title.length > 42 ? `${article.title.slice(0, 39)}...` : article.title;
           matchedMap.set(entry.symbol, { symbol: entry.symbol, title: shortTitle, link: article.link });
         }
@@ -459,13 +464,12 @@ async function fetchYahooFallbackPool(budget) {
   return Array.from(merged.values());
 }
 
-// Strictly returns an object ONLY when a verified fundamental good-news headline is found
 async function fetchVerifiedGoodNews(symbol, companyName, preMatchedNewsMap, budget) {
   if (preMatchedNewsMap && preMatchedNewsMap.has(symbol)) {
     return preMatchedNewsMap.get(symbol);
   }
 
-  const cacheKey = `good_news_5m_${symbol}`;
+  const cacheKey = `good_news_v2_5m_${symbol}`;
   const cached = await getEdgeCache(cacheKey);
   if (cached !== null) {
     return cached && cached.title && cached.link ? cached : null;
@@ -475,7 +479,6 @@ async function fetchVerifiedGoodNews(symbol, companyName, preMatchedNewsMap, bud
     return null;
   }
 
-  // 1) Check Yahoo Finance stock news items for fundamental catalysts
   try {
     budget.used++;
     const searchUrl = new URL("/v1/finance/search", `https://${YAHOO_HOST}`);
@@ -496,7 +499,7 @@ async function fetchVerifiedGoodNews(symbol, companyName, preMatchedNewsMap, bud
       for (const item of newsList) {
         const title = String(item?.title || "").trim();
         const link = String(item?.link || "").trim();
-        if (title && link && isFundamentalGoodNews(title)) {
+        if (title && link && isFundamentalGoodNews(title, symbol)) {
           const shortTitle = title.length > 42 ? `${title.slice(0, 39)}...` : title;
           const newsObj = { title: shortTitle, link };
           await setEdgeCache(cacheKey, newsObj, NEWS_CACHE_TTL_SECONDS);
@@ -506,7 +509,6 @@ async function fetchVerifiedGoodNews(symbol, companyName, preMatchedNewsMap, bud
     }
   } catch (_) {}
 
-  // 2) Targeted Bing News RSS search for corporate catalyst keywords (order, dividend, profit, approval)
   if (budget.used < budget.max) {
     try {
       budget.used++;
@@ -541,7 +543,7 @@ async function fetchVerifiedGoodNews(symbol, companyName, preMatchedNewsMap, bud
               if (realUrl && realUrl.startsWith("http")) cleanLink = realUrl;
             } catch (_) {}
 
-            if (cleanTitle && cleanLink.startsWith("http") && isFundamentalGoodNews(cleanTitle)) {
+            if (cleanTitle && cleanLink.startsWith("http") && isFundamentalGoodNews(cleanTitle, symbol)) {
               const shortTitle = cleanTitle.length > 42 ? `${cleanTitle.slice(0, 39)}...` : cleanTitle;
               const newsObj = { title: shortTitle, link: cleanLink };
               await setEdgeCache(cacheKey, newsObj, NEWS_CACHE_TTL_SECONDS);
@@ -599,8 +601,9 @@ async function fetchTopGainers(env, indexName = DEFAULT_INDEX, budget) {
   }
 
   const allItems = Array.from(mergedMap.values());
+  // Strictly enforce +0.5% to +5.0% maximum gain (blocks everything above +5.0%)
   const stocks = allItems
-    .filter((item) => item.perChange >= 0.5 && item.perChange <= 20.0)
+    .filter((item) => item.perChange >= 0.5 && item.perChange <= 5.0)
     .sort((a, b) => {
       const aHasNews = preMatchedNewsMap.has(a.symbol) ? 1 : 0;
       const bHasNews = preMatchedNewsMap.has(b.symbol) ? 1 : 0;
@@ -659,7 +662,8 @@ function analyzeStock(stock, prevSnap) {
     ltp >= 50 &&
     isHighVol &&
     isStrongIntradayMove &&
-    pct >= 0.5;
+    pct >= 0.5 &&
+    pct <= 5.0;
 
   const yearHigh = parseCleanNumber(stock.yearHigh);
   const twoHundredDMA = parseCleanNumber(stock.twoHundredDayAvg);
@@ -678,6 +682,7 @@ function analyzeStock(stock, prevSnap) {
   const isLongTermPick =
     ltp >= 50 &&
     pct >= 0.5 &&
+    pct <= 5.0 &&
     aboveLongTrend &&
     healthyFundamentals;
 
@@ -752,7 +757,7 @@ async function buildTelegramMessages(stocks, prevStateMap = {}, sentTodaySet = n
     if (qualified.length >= maxLimit) break;
   }
 
-  const mainHeader = `🟢 <b>GOOD NEWS STOCKS ONLY (Orders, Dividends, Profits & Deals) [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
+  const mainHeader = `🟢 <b>GOOD NEWS STOCKS ONLY (+0.5% to +5.0% Max) [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
   const contHeader = `🟢 <b>GOOD NEWS STOCKS (Cont.)</b> • ${timeIst} IST\n\n`;
 
   const MAX_TG_CHARS = 3950;
@@ -773,7 +778,7 @@ async function buildTelegramMessages(stocks, prevStateMap = {}, sentTodaySet = n
       appendBlock(formatStockLine(stock, idx + 1, analysis, newsObj));
     });
   } else {
-    appendBlock(`⚪ No new NSE gainers with verified fundamental <b>Good News</b> right now.`);
+    appendBlock(`⚪ No new NSE gainers (+0.5% to +5.0%) with verified fundamental <b>Good News</b> right now.`);
   }
 
   if (currentMsg.trim().length > 0) {
@@ -826,9 +831,10 @@ export default {
           return Response.json({
             status: "empty",
             mode: "good-news-only",
+            maxGainPct: 5.0,
             source,
             subrequestsUsed: budget.used,
-            message: "No clean EQ gainers returned"
+            message: "No clean EQ gainers (+0.5% to +5.0%) returned"
           });
         }
 
@@ -869,8 +875,9 @@ export default {
         const telegram = await sendTelegramMessages(env, messages, budget);
         return Response.json({
           status: "ok",
-          version: "v30-good-news-only-with-dedupe",
-          mode: "GOOD NEWS STOCKS ONLY",
+          version: "v31-good-news-only-max5pct",
+          mode: "GOOD NEWS STOCKS ONLY (+0.5% to +5.0% MAX)",
+          maxGainPct: 5.0,
           source,
           nseUniverseScanned: universeCount,
           matchedCount,
@@ -886,8 +893,8 @@ export default {
 
     return Response.json({
       status: "ok",
-      version: "v30-good-news-only-with-dedupe",
-      mode: "GOOD NEWS STOCKS ONLY (Orders, Dividends, Profits, Deals, Approvals)",
+      version: "v31-good-news-only-max5pct",
+      mode: "GOOD NEWS STOCKS ONLY (+0.5% TO +5.0% MAX)",
       defaultIndex: DEFAULT_INDEX,
       usage: "/send-now (or /send-now?force=1 to re-send today's already alerted stocks)"
     });
