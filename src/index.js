@@ -25,22 +25,38 @@ const GLOBAL_MARKET_RSS_FEEDS = [
   "https://www.livemint.com/rss/markets"
 ];
 
-// Only allow fundamental, financial, order, dividend, event & growth headlines
-const ALLOWED_NEWS_REGEX = /\b(growth|income|event|events|revenue|revenues|financial|financials|quarter|quarterly|q1|q2|q3|q4|fy\d{2,4}|result|results|annual report|dividend|dividends|purchase|purchases|acquire|acquires|acquisition|profit|profits|net profit|pat|operating profit|ebitda|order|orders|contract|contracts|bagged|bags|awarded|wins|won|sales|turnover|earnings|margin|margins|expands|expansion|capex|board meet|bonus|split|buyback|merger|demerger|jv|joint venture|mou|partnership|launch|launches|approval|usfda)\b/i;
+// Only allow genuine fundamental, corporate action, result, dividend & order headlines
+const ALLOWED_NEWS_REGEX = /\b(q[1-4]\s*fy\d{2,4}|q[1-4]\s*results?|quarterly\s*results?|financial\s*results?|annual\s*report|net\s*profit|operating\s*profit|ebitda|revenue\s*(rises|jumps|grows|up|falls|drops)|profit\s*(rises|jumps|grows|up|falls|drops)|dividend|interim\s*dividend|final\s*dividend|order\s*win|bags?\s*order|bagged\s*order|awarded\s*contract|wins?\s*contract|acquisition|acquires|stake\s*sale|bonus\s*issue|stock\s*split|buyback|merger|demerger|joint\s*venture|mou\s*signed|capex|expansion|usfda\s*approval|board\s*meeting)\b/i;
 
-// Strictly block full OR truncated quote pages ("share pri...", "stock pri...", "live nse", etc.) and price-action chatter
-const BLOCKED_PRICE_NEWS_REGEX = /(share\s*pri|stock\s*pri|shares?\s*(jump|surge|rally|soar|plunge|tumble|fall|drop|slip|gain|rise|tank|zoom|hit)|stocks?\s*(jump|surge|rally|fall|drop|gain|rise|watch|buzz)|live\s*nse|live\s*bse|nse\s*live|bse\s*live|stock\s*quote|market\s*cap|upper\s*circuit|lower\s*circuit|52[\s-]*week|all[\s-]*time\s*high|record\s*high|top\s*gainers|top\s*losers|intraday|target\s*price|buy\s*or\s*sell|should\s*you\s*buy|technical\s*breakout|chart\s*check|sensex|nifty\s*today)/i;
+// Strictly block full/truncated quote pages, generic news hubs, listicles, and price-action chatter
+const BLOCKED_PRICE_NEWS_REGEX = /(share\s*price|stock\s*price|share\s*pri|stock\s*pri|\bnews\b\s*$|latest\s*news|live\s*nse|live\s*bse|nse\s*live|bse\s*live|stock\s*quote|market\s*cap|shares?\s*(jump|surge|rally|soar|plunge|tumble|fall|drop|slip|gain|rise|tank|zoom|hit)|stocks?\s*(jump|surge|rally|fall|drop|gain|rise|watch|buzz)|top\s*gainers|top\s*losers|intraday|target\s*price|buy\s*or\s*sell|should\s*you\s*buy|technical\s*breakout|chart\s*check|ipo\s*stocks)/i;
 
-function isQualifyingFundamentalNews(title) {
-  const text = String(title || "").trim();
-  if (!text || text.length < 18) return false;
+function isQualifyingFundamentalNews(rawTitle, symbol = "", companyName = "") {
+  const text = String(rawTitle || "").trim();
+  if (!text || text.length < 22) return false;
 
-  // Reject if the headline starts with "<Company Name> Share Pri..." or "<Company Name> Stock Pri..."
-  if (/^[a-z0-9\s&.-]{2,45}\b(share|stock)\s*pri/i.test(text)) return false;
+  // Reject any headline containing "Share Price", "Stock Price", or ending with "News"
+  if (BLOCKED_PRICE_NEWS_REGEX.test(text)) return false;
 
-  const hasFundamentalCatalyst = ALLOWED_NEWS_REGEX.test(text);
-  const isPurePriceChatter = BLOCKED_PRICE_NEWS_REGEX.test(text);
-  return hasFundamentalCatalyst && !isPurePriceChatter;
+  // Reject truncated titles containing "Share Pri..." or "Stock Pri..."
+  if (/\b(share|stock)\s*pri/i.test(text)) return false;
+
+  // Must match a concrete fundamental/corporate catalyst
+  if (!ALLOWED_NEWS_REGEX.test(text)) return false;
+
+  // Verify the article actually mentions the stock symbol or core company name
+  const upperText = text.toUpperCase();
+  const upperSym = String(symbol || "").toUpperCase();
+  const cleanBase = cleanCompanyBaseName(companyName).toUpperCase();
+
+  // Prevent "EMAMILTD" matching "EMAMI REALTY"
+  if (upperSym === "EMAMILTD" && upperText.includes("EMAMI REALTY")) return false;
+
+  const escapedSym = upperSym.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const matchesSymbol = upperSym.length >= 3 && new RegExp(`\\b${escapedSym}\\b`).test(upperText);
+  const matchesCompany = cleanBase.length >= 4 && upperText.includes(cleanBase);
+
+  return matchesSymbol || matchesCompany;
 }
 
 const BROWSER_HEADERS = {
@@ -98,29 +114,37 @@ function isAllowedEquity(item) {
   return true;
 }
 
-function getTodayISTKey() {
-  const now = new Date();
-  const parts = new Intl.DateTimeFormat("en-CA", {
+function getISTParts(date = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-US", {
     timeZone: "Asia/Kolkata",
     year: "numeric",
     month: "2-digit",
-    day: "2-digit"
-  }).formatToParts(now);
-  const y = parts.find((p) => p.type === "year")?.value || "2026";
-  const m = parts.find((p) => p.type === "month")?.value || "01";
-  const d = parts.find((p) => p.type === "day")?.value || "01";
-  return `sent_tg_stocks_${y}-${m}-${d}`;
+    day: "2-digit",
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false
+  }).formatToParts(date);
+
+  const map = {};
+  for (const p of parts) {
+    map[p.type] = p.value;
+  }
+  return map;
+}
+
+function getTodayISTKey() {
+  const p = getISTParts(new Date());
+  return `sent_tg_stocks_${p.year || "2026"}-${p.month || "01"}-${p.day || "01"}`;
 }
 
 function isMarketOpenIST() {
-  const now = new Date();
-  const istString = now.toLocaleString("en-US", { timeZone: "Asia/Kolkata" });
-  const istDate = new Date(istString);
+  const p = getISTParts(new Date());
+  if (p.weekday === "Sat" || p.weekday === "Sun") return false;
 
-  const day = istDate.getDay();
-  if (day === 0 || day === 6) return false;
-
-  const totalMinutes = istDate.getHours() * 60 + istDate.getMinutes();
+  const hour = Number(p.hour || 0) % 24;
+  const minute = Number(p.minute || 0);
+  const totalMinutes = hour * 60 + minute;
   return totalMinutes >= (9 * 60 + 15) && totalMinutes <= (15 * 60 + 30);
 }
 
@@ -172,8 +196,8 @@ async function setEdgeCache(key, data, ttlSeconds) {
   } catch (_) {}
 }
 
-async function getCachedJson(env, key, budget) {
-  if (env.MARKET_KV && budget && budget.used < budget.max) {
+async function getCachedJson(env, key, budget, bypassLimit = false) {
+  if (env.MARKET_KV && budget && (bypassLimit || budget.used < budget.max)) {
     budget.used++;
     const kvVal = await env.MARKET_KV.get(key, "json");
     if (kvVal !== null) return kvVal;
@@ -181,8 +205,8 @@ async function getCachedJson(env, key, budget) {
   return await getEdgeCache(key);
 }
 
-async function setCachedJson(env, key, data, ttlSeconds, budget) {
-  if (env.MARKET_KV && budget && budget.used < budget.max) {
+async function setCachedJson(env, key, data, ttlSeconds, budget, bypassLimit = false) {
+  if (env.MARKET_KV && budget && (bypassLimit || budget.used < budget.max)) {
     budget.used++;
     await env.MARKET_KV.put(key, JSON.stringify(data), { expirationTtl: ttlSeconds });
   }
@@ -191,13 +215,13 @@ async function setCachedJson(env, key, data, ttlSeconds, budget) {
 
 async function getAlreadySentSet(env, budget) {
   const key = getTodayISTKey();
-  const list = await getCachedJson(env, key, budget);
+  const list = await getCachedJson(env, key, budget, true);
   return new Set(Array.isArray(list) ? list : []);
 }
 
 async function saveAlreadySentSet(env, sentSet, budget) {
   const key = getTodayISTKey();
-  await setCachedJson(env, key, Array.from(sentSet), SENT_DEDUP_TTL_SECONDS, budget);
+  await setCachedJson(env, key, Array.from(sentSet), SENT_DEDUP_TTL_SECONDS, budget, true);
 }
 
 async function resolveCycleMode(env, budget, forcedMode) {
@@ -274,7 +298,7 @@ async function getAllNseEquities(env, budget) {
 }
 
 async function scanGlobalRssForAllNse(allEquities, env, budget) {
-  const cacheKey = "global_rss_fundamental_hits_v3";
+  const cacheKey = "global_rss_fundamental_hits_v4";
   const cached = await getCachedJson(env, cacheKey, budget);
   if (cached && Array.isArray(cached.hits)) {
     return cached.hits;
@@ -291,6 +315,7 @@ async function scanGlobalRssForAllNse(allEquities, env, budget) {
     if (eq.cleanName && eq.cleanName.length >= 6) {
       nameEntries.push({
         symbol: eq.symbol,
+        name: eq.name,
         upperName: eq.cleanName.toUpperCase()
       });
     }
@@ -317,7 +342,7 @@ async function scanGlobalRssForAllNse(allEquities, env, budget) {
         if (titleMatch && linkMatch) {
           const title = decodeXmlEntities(titleMatch[1]).replace(/\s+-\s+[^-]+$/, "").trim();
           const link = decodeXmlEntities(linkMatch[1]).trim();
-          if (title && link.startsWith("http") && isQualifyingFundamentalNews(title)) {
+          if (title && link.startsWith("http")) {
             items.push({ title, link });
           }
         }
@@ -335,16 +360,17 @@ async function scanGlobalRssForAllNse(allEquities, env, budget) {
 
       const tokens = article.title.match(/\b[A-Z]{3,15}\b/g) || [];
       for (const tok of tokens) {
-        if (symbolMap.has(tok) && !matchedMap.has(tok)) {
-          const shortTitle = article.title.length > 42 ? `${article.title.slice(0, 39)}...` : article.title;
+        const eq = symbolMap.get(tok);
+        if (eq && !matchedMap.has(tok) && isQualifyingFundamentalNews(article.title, eq.symbol, eq.name)) {
+          const shortTitle = article.title.length > 85 ? `${article.title.slice(0, 82)}...` : article.title;
           matchedMap.set(tok, { symbol: tok, title: shortTitle, link: article.link });
         }
       }
 
       for (const entry of nameEntries) {
         if (matchedMap.has(entry.symbol)) continue;
-        if (upperTitle.includes(entry.upperName)) {
-          const shortTitle = article.title.length > 42 ? `${article.title.slice(0, 39)}...` : article.title;
+        if (upperTitle.includes(entry.upperName) && isQualifyingFundamentalNews(article.title, entry.symbol, entry.name)) {
+          const shortTitle = article.title.length > 85 ? `${article.title.slice(0, 82)}...` : article.title;
           matchedMap.set(entry.symbol, { symbol: entry.symbol, title: shortTitle, link: article.link });
         }
       }
@@ -487,12 +513,12 @@ async function fetchYahooPredefined(scrId, budget) {
 async function fetchQualifyingStockNews(symbol, companyName, preMatchedNewsMap, budget) {
   if (preMatchedNewsMap && preMatchedNewsMap.has(symbol)) {
     const pre = preMatchedNewsMap.get(symbol);
-    if (pre && isQualifyingFundamentalNews(pre.title)) {
+    if (pre && isQualifyingFundamentalNews(pre.title, symbol, companyName)) {
       return pre;
     }
   }
 
-  const cacheKey = `fund_news_5m_v2_${symbol}`;
+  const cacheKey = `fund_news_5m_v3_${symbol}`;
   const cached = await getEdgeCache(cacheKey);
   if (cached !== null) {
     return cached.skip ? null : cached;
@@ -523,8 +549,8 @@ async function fetchQualifyingStockNews(symbol, companyName, preMatchedNewsMap, 
       for (const item of newsItems) {
         const title = String(item?.title || "").trim();
         const link = String(item?.link || "").trim();
-        if (title && link && isQualifyingFundamentalNews(title)) {
-          const shortTitle = title.length > 42 ? `${title.slice(0, 39)}...` : title;
+        if (title && link && isQualifyingFundamentalNews(title, symbol, companyName)) {
+          const shortTitle = title.length > 85 ? `${title.slice(0, 82)}...` : title;
           const newsObj = { title: shortTitle, link };
           await setEdgeCache(cacheKey, newsObj, NEWS_CACHE_TTL_SECONDS);
           return newsObj;
@@ -571,8 +597,8 @@ async function fetchQualifyingStockNews(symbol, companyName, preMatchedNewsMap, 
               if (realUrl && realUrl.startsWith("http")) cleanLink = realUrl;
             } catch (_) {}
 
-            if (cleanTitle && cleanLink.startsWith("http") && isQualifyingFundamentalNews(cleanTitle)) {
-              const shortTitle = cleanTitle.length > 42 ? `${cleanTitle.slice(0, 39)}...` : cleanTitle;
+            if (cleanTitle && cleanLink.startsWith("http") && isQualifyingFundamentalNews(cleanTitle, symbol, companyName)) {
+              const shortTitle = cleanTitle.length > 85 ? `${cleanTitle.slice(0, 82)}...` : cleanTitle;
               const newsObj = { title: shortTitle, link: cleanLink };
               await setEdgeCache(cacheKey, newsObj, NEWS_CACHE_TTL_SECONDS);
               return newsObj;
@@ -850,7 +876,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/send-now") {
-      const budget = { used: 0, max: 34 };
+      const budget = { used: 0, max: 42 };
       try {
         const indexName = url.searchParams.get("index") || DEFAULT_INDEX;
         const limit = Math.min(Number(url.searchParams.get("limit") || DEFAULT_LIMIT), 50);
@@ -868,6 +894,7 @@ export default {
         if (!stocks.length) {
           return Response.json({
             status: "empty",
+            version: "v26-strict-fundamental-filter",
             mode,
             source,
             subrequestsUsed: budget.used,
@@ -908,7 +935,7 @@ export default {
 
         return Response.json({
           status: "ok",
-          version: "v25-dedup-and-strict-fundamental-news",
+          version: "v26-strict-fundamental-filter",
           mode,
           source,
           nseUniverseScanned: universeCount,
@@ -926,7 +953,7 @@ export default {
 
     return Response.json({
       status: "ok",
-      version: "v25-dedup-and-strict-fundamental-news",
+      version: "v26-strict-fundamental-filter",
       defaultIndex: DEFAULT_INDEX,
       defaultLimit: DEFAULT_LIMIT,
       usage: "/send-now (optional: ?mode=high | ?mode=low | ?reset=1)"
@@ -938,7 +965,7 @@ export default {
 
     ctx.waitUntil(
       (async () => {
-        const budget = { used: 0, max: 34 };
+        const budget = { used: 0, max: 42 };
         try {
           const mode = await resolveCycleMode(env, budget, null);
           const [alreadySentSet, movers] = await Promise.all([
