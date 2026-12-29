@@ -157,31 +157,6 @@ async function setCachedJson(env, key, data, ttlSeconds, budget) {
   await setEdgeCache(key, data, ttlSeconds);
 }
 
-// Alternates between Top High (Gainers) and Top Low (Losers) every 2.5 minutes inside a 5-minute cycle
-async function resolveCycleMode(env, budget, forcedMode) {
-  if (forcedMode === "high" || forcedMode === "low") {
-    return forcedMode;
-  }
-
-  // Time-slot fallback (2.5 min = 150,000 ms): even slots = "high", odd slots = "low"
-  const timeSlotMode = Math.floor(Date.now() / 150000) % 2 === 0 ? "high" : "low";
-
-  if (env.MARKET_KV && budget.used + 2 <= budget.max) {
-    try {
-      budget.used++;
-      const lastMode = await env.MARKET_KV.get("cycle_turn_mode_v1");
-      const nextMode = lastMode === "high" ? "low" : "high";
-      budget.used++;
-      await env.MARKET_KV.put("cycle_turn_mode_v1", nextMode);
-      return nextMode;
-    } catch (_) {
-      return timeSlotMode;
-    }
-  }
-
-  return timeSlotMode;
-}
-
 async function getAllNseEquities(env, budget) {
   const kvKey = "nse_all_eq_master_v1";
   const cached = await getCachedJson(env, kvKey, budget);
@@ -417,14 +392,14 @@ async function fetchFromNSEIndices(indexName = DEFAULT_INDEX, budget) {
     .map(mapNSEItem);
 }
 
-async function fetchYahooPredefined(scrId, budget) {
+async function fetchYahooDayGainers(budget) {
   if (budget.used >= budget.max) return [];
   budget.used++;
   const yahooUrl = new URL("/v1/finance/screener/predefined/saved", `https://${YAHOO_HOST}`);
   yahooUrl.searchParams.set("formatted", "false");
   yahooUrl.searchParams.set("lang", "en-IN");
   yahooUrl.searchParams.set("region", "IN");
-  yahooUrl.searchParams.set("scrIds", scrId);
+  yahooUrl.searchParams.set("scrIds", "day_gainers_in");
   yahooUrl.searchParams.set("count", "150");
 
   const res = await fetch(yahooUrl.toString(), {
@@ -515,7 +490,7 @@ async function fetchLatestStockNews(symbol, companyName, preMatchedNewsMap, budg
         if (itemMatch) {
           const block = itemMatch[1];
           const titleMatch = block.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
-          const linkMatch = block.match(/<link>([\s\S]*?)<\/link>/i);
+          const linkMatch = block.match(/<link>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/link>/i);
           if (titleMatch && linkMatch) {
             const cleanTitle = decodeXmlEntities(titleMatch[1]).replace(/\s+-\s+[^-]+$/, "").trim();
             let cleanLink = decodeXmlEntities(linkMatch[1]).trim();
@@ -541,7 +516,7 @@ async function fetchLatestStockNews(symbol, companyName, preMatchedNewsMap, budg
   return fallbackObj;
 }
 
-async function fetchSideMovers(env, indexName = DEFAULT_INDEX, mode = "high", budget) {
+async function fetchTopGainers(env, indexName = DEFAULT_INDEX, budget) {
   const [allEquities, indexResult] = await Promise.all([
     getAllNseEquities(env, budget),
     (async () => {
@@ -553,8 +528,7 @@ async function fetchSideMovers(env, indexName = DEFAULT_INDEX, mode = "high", bu
       } catch (err) {
         console.warn("Primary NSE index fetch failed, using Yahoo fallback:", err.message);
       }
-      const scrId = mode === "high" ? "day_gainers_in" : "day_losers_in";
-      const yahooList = await fetchYahooPredefined(scrId, budget);
+      const yahooList = await fetchYahooDayGainers(budget);
       return { items: yahooList, baseLabel: "NSE via Yahoo Feed" };
     })()
   ]);
@@ -584,10 +558,9 @@ async function fetchSideMovers(env, indexName = DEFAULT_INDEX, mode = "high", bu
   }
 
   const allItems = Array.from(mergedMap.values());
-  const stocks =
-    mode === "high"
-      ? allItems.filter((item) => item.perChange > 0).sort((a, b) => b.perChange - a.perChange)
-      : allItems.filter((item) => item.perChange < 0).sort((a, b) => a.perChange - b.perChange);
+  const stocks = allItems
+    .filter((item) => item.perChange > 0)
+    .sort((a, b) => b.perChange - a.perChange);
 
   const universeCount = allEquities.length || allItems.length;
   const sourceLabel = `${indexResult.baseLabel} • ${universeCount} NSE EQ Scanned`;
@@ -603,11 +576,13 @@ async function fetchSideMovers(env, indexName = DEFAULT_INDEX, mode = "high", bu
 function analyzeStock(stock, prevSnap) {
   const ltp = parseCleanNumber(stock.ltp);
   const pct = parseCleanNumber(stock.perChange);
-  const absPct = Math.abs(pct);
   const open = parseCleanNumber(stock.open_price || ltp);
   const high = parseCleanNumber(stock.high_price || ltp);
   const low = parseCleanNumber(stock.low_price || ltp);
   const vol = parseCleanNumber(stock.trade_quantity);
+
+  // Percentage decrease from Today High (0.00% if at day high, negative if below)
+  const belowHighPct = high > 0 ? ((ltp - high) / high) * 100 : 0;
 
   const isHighVol = vol >= HIGH_VOL_THRESHOLD;
   const volBadge = isHighVol ? "🟢" : "🔴";
@@ -634,14 +609,14 @@ function analyzeStock(stock, prevSnap) {
     flowStatus = isBuyDominant ? "Buy▲🟢 Sell▼🔴" : "Buy▼🔴 Sell▲🟢";
   }
 
-  const isStrongIntradayMove = pct >= 0 ? buyRatio >= 0.60 : buyRatio <= 0.40;
+  const isStrongIntradayMove = buyRatio >= 0.60;
   const isIntradayPick =
     ltp >= 100 &&
     ltp <= 1500 &&
     isHighVol &&
     isStrongIntradayMove &&
-    absPct >= 5.0 &&
-    absPct <= 16.0;
+    pct >= 5.0 &&
+    pct <= 16.0;
 
   const yearHigh = parseCleanNumber(stock.yearHigh);
   const twoHundredDMA = parseCleanNumber(stock.twoHundredDayAvg);
@@ -663,17 +638,21 @@ function analyzeStock(stock, prevSnap) {
     aboveLongTrend &&
     healthyFundamentals;
 
-  return { vol, volBadge, flowStatus, ltp, isIntradayPick, isLongTermPick };
+  return { vol, volBadge, flowStatus, ltp, belowHighPct, isIntradayPick, isLongTermPick };
 }
 
 function formatStockLine(stock, rank, analysis, newsMap) {
   const sym = escapeHtml(stock.symbol);
   const ltp = parseCleanNumber(stock.ltp).toFixed(2);
   const rawPct = parseCleanNumber(stock.perChange);
-  const pctStr = rawPct >= 0 ? `+${rawPct.toFixed(2)}%` : `${rawPct.toFixed(2)}%`;
+  const pctStr = `+${rawPct.toFixed(2)}%`;
   const prevClose = parseCleanNumber(stock.prev_price).toFixed(2);
   const high = parseCleanNumber(stock.high_price || stock.ltp).toFixed(2);
   const low = parseCleanNumber(stock.low_price || stock.ltp).toFixed(2);
+
+  // Format below-high decrease percentage cleanly (e.g., -1.45% or 0.00%)
+  const belowPctVal = analysis.belowHighPct;
+  const belowPctStr = belowPctVal < -0.005 ? `${belowPctVal.toFixed(2)}%` : "0.00%";
 
   let pickTag = "";
   if (analysis.isIntradayPick && analysis.isLongTermPick) {
@@ -692,12 +671,12 @@ function formatStockLine(stock, rank, analysis, newsMap) {
   }
 
   return (
-    `${rank}. <b>${sym}</b>${pickTag} ₹${ltp} (<b>${pctStr}</b>) | P:${prevClose} H:${high} L:${low}\n` +
+    `${rank}. <b>${sym}</b>${pickTag} ₹${ltp} (<b>${pctStr}</b>) | 📉 Below High: <b>${belowPctStr}</b> | P:${prevClose} H:${high} L:${low}\n` +
     `   Vol:${formatIndianVol(analysis.vol)}${analysis.volBadge} | ${analysis.flowStatus}${newsPart}\n`
   );
 }
 
-async function buildTelegramMessages(stocks, prevStateMap = {}, label = DEFAULT_INDEX, maxLimit = DEFAULT_LIMIT, mode = "high", preMatchedNewsMap, budget) {
+async function buildTelegramMessages(stocks, prevStateMap = {}, label = DEFAULT_INDEX, maxLimit = DEFAULT_LIMIT, preMatchedNewsMap, budget) {
   const timeIst = new Date().toLocaleString("en-IN", {
     timeZone: "Asia/Kolkata",
     hour: "2-digit",
@@ -730,13 +709,8 @@ async function buildTelegramMessages(stocks, prevStateMap = {}, label = DEFAULT_
     }
   }
 
-  const isHigh = mode === "high";
-  const mainHeader = isHigh
-    ? `🟢 <b>TOP HIGH 50 GAINERS (+%) — Intraday & Long [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`
-    : `🔴 <b>TOP LOW 50 DECREASERS (-%) — Intraday & Long [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
-  const contHeader = isHigh
-    ? `🟢 <b>TOP HIGH GAINERS (Cont.)</b> • ${timeIst} IST\n\n`
-    : `🔴 <b>TOP LOW DECREASERS (Cont.)</b> • ${timeIst} IST\n\n`;
+  const mainHeader = `🟢 <b>TOP HIGH 50 GAINERS (+%) — Intraday & Long [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
+  const contHeader = `🟢 <b>TOP HIGH GAINERS (Cont.)</b> • ${timeIst} IST\n\n`;
 
   const MAX_TG_CHARS = 3950;
   const messages = [];
@@ -756,11 +730,7 @@ async function buildTelegramMessages(stocks, prevStateMap = {}, label = DEFAULT_
       appendBlock(formatStockLine(stock, idx + 1, analysis, newsMap));
     });
   } else {
-    appendBlock(
-      isHigh
-        ? `⚪ No Top High (+%) stocks currently meet the <b>INTRADAY</b> or <b>LONG</b> criteria.`
-        : `⚪ No Top Low (-%) stocks currently meet the <b>INTRADAY</b> or <b>LONG</b> criteria.`
-    );
+    appendBlock(`⚪ No Top High (+%) stocks currently meet the <b>INTRADAY</b> or <b>LONG</b> criteria.`);
   }
 
   if (currentMsg.trim().length > 0) {
@@ -805,18 +775,16 @@ export default {
       try {
         const indexName = url.searchParams.get("index") || DEFAULT_INDEX;
         const limit = Math.min(Number(url.searchParams.get("limit") || DEFAULT_LIMIT), 50);
-        const forcedMode = url.searchParams.get("mode"); // optional ?mode=high or ?mode=low
-        const mode = await resolveCycleMode(env, budget, forcedMode);
 
-        const { source, universeCount, stocks, preMatchedNewsMap } = await fetchSideMovers(env, indexName, mode, budget);
+        const { source, universeCount, stocks, preMatchedNewsMap } = await fetchTopGainers(env, indexName, budget);
 
         if (!stocks.length) {
           return Response.json({
             status: "empty",
-            mode,
+            mode: "high",
             source,
             subrequestsUsed: budget.used,
-            message: `No clean EQ ${mode === "high" ? "gainers" : "decreasers"} returned`
+            message: "No clean EQ gainers returned"
           });
         }
 
@@ -831,7 +799,6 @@ export default {
           prevStateMap,
           source,
           limit,
-          mode,
           preMatchedNewsMap,
           budget
         );
@@ -844,9 +811,8 @@ export default {
         const telegram = await sendTelegramMessages(env, messages, budget);
         return Response.json({
           status: "ok",
-          version: "v23-5min-alternating-high50-low50",
-          cycleSlot: mode === "high" ? "First 2.5 min -> TOP HIGH 50 (+%)" : "Next 2.5 min -> TOP LOW 50 (-%)",
-          mode,
+          version: "v24-top-gainers-only-with-below-pct",
+          mode: "high",
           source,
           nseUniverseScanned: universeCount,
           matchedCount,
@@ -862,11 +828,11 @@ export default {
 
     return Response.json({
       status: "ok",
-      version: "v23-5min-alternating-high50-low50",
-      schedulePlan: "5-min cycle: First 2.5 min TOP HIGH 50 (+%), Next 2.5 min TOP LOW 50 (-%)",
+      version: "v24-top-gainers-only-with-below-pct",
+      mode: "TOP HIGH GAINERS (+%) ONLY",
       defaultIndex: DEFAULT_INDEX,
       defaultLimit: DEFAULT_LIMIT,
-      usage: "/send-now (or /send-now?mode=high | /send-now?mode=low)"
+      usage: "/send-now"
     });
   },
 
@@ -877,8 +843,7 @@ export default {
       (async () => {
         const budget = { used: 0, max: 34 };
         try {
-          const mode = await resolveCycleMode(env, budget, null);
-          const { source, stocks, preMatchedNewsMap } = await fetchSideMovers(env, DEFAULT_INDEX, mode, budget);
+          const { source, stocks, preMatchedNewsMap } = await fetchTopGainers(env, DEFAULT_INDEX, budget);
 
           if (stocks.length) {
             let prevStateMap = {};
@@ -892,7 +857,6 @@ export default {
               prevStateMap,
               source,
               DEFAULT_LIMIT,
-              mode,
               preMatchedNewsMap,
               budget
             );
