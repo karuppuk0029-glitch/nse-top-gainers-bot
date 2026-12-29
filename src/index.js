@@ -3,7 +3,7 @@ const DEFAULT_LIMIT = 50;
 const HIGH_VOL_THRESHOLD = 500000;
 const NEWS_CACHE_TTL_SECONDS = 300;
 const EQUITY_LIST_TTL_SECONDS = 86400;
-const MAX_NEWS_LOOKUPS_PER_RUN = 15;
+const MAX_NEWS_LOOKUPS_PER_RUN = 12;
 
 const BLOCKED_SERIES = new Set([
   "BE", "BL", "BT", "BZ", "GC", "IL", "IQ", "IT",
@@ -140,16 +140,18 @@ async function setEdgeCache(key, data, ttlSeconds) {
   } catch (_) {}
 }
 
-async function getCachedJson(env, key) {
-  if (env.MARKET_KV) {
+async function getCachedJson(env, key, budget) {
+  if (env.MARKET_KV && budget && budget.used < budget.max) {
+    budget.used++;
     const kvVal = await env.MARKET_KV.get(key, "json");
     if (kvVal !== null) return kvVal;
   }
   return await getEdgeCache(key);
 }
 
-async function setCachedJson(env, key, data, ttlSeconds) {
-  if (env.MARKET_KV) {
+async function setCachedJson(env, key, data, ttlSeconds, budget) {
+  if (env.MARKET_KV && budget && budget.used < budget.max) {
+    budget.used++;
     await env.MARKET_KV.put(key, JSON.stringify(data), { expirationTtl: ttlSeconds });
   }
   await setEdgeCache(key, data, ttlSeconds);
@@ -157,7 +159,7 @@ async function setCachedJson(env, key, data, ttlSeconds) {
 
 async function getAllNseEquities(env, budget) {
   const kvKey = "nse_all_eq_master_v1";
-  const cached = await getCachedJson(env, kvKey);
+  const cached = await getCachedJson(env, kvKey, budget);
   if (Array.isArray(cached) && cached.length > 1500) {
     return cached;
   }
@@ -194,7 +196,7 @@ async function getAllNseEquities(env, budget) {
       }
 
       if (list.length > 1500) {
-        await setCachedJson(env, kvKey, list, EQUITY_LIST_TTL_SECONDS);
+        await setCachedJson(env, kvKey, list, EQUITY_LIST_TTL_SECONDS, budget);
       }
       if (list.length > 0) return list;
     }
@@ -207,7 +209,7 @@ async function getAllNseEquities(env, budget) {
 
 async function scanGlobalRssForAllNse(allEquities, env, budget) {
   const cacheKey = "global_rss_2000_hits_v1";
-  const cached = await getCachedJson(env, cacheKey);
+  const cached = await getCachedJson(env, cacheKey, budget);
   if (cached && Array.isArray(cached.hits)) {
     return cached.hits;
   }
@@ -285,7 +287,7 @@ async function scanGlobalRssForAllNse(allEquities, env, budget) {
 
   const hits = Array.from(matchedMap.values()).slice(0, 35);
   if (hits.length > 0) {
-    await setCachedJson(env, cacheKey, { hits }, NEWS_CACHE_TTL_SECONDS);
+    await setCachedJson(env, cacheKey, { hits }, NEWS_CACHE_TTL_SECONDS, budget);
   }
   return hits;
 }
@@ -424,14 +426,14 @@ async function fetchFromYahooIndia(budget) {
   return [...gainersList, ...losersList];
 }
 
-// Budget-guarded Headline Fetcher (max 2 subrequests per uncached stock, 5-min Edge + KV cache)
-async function fetchLatestStockNews(symbol, companyName, env, preMatchedNewsMap, budget) {
+// Single-subrequest Headline Fetcher (uses Edge Cache for 0 subrequests + 1 Yahoo/Bing call max per uncached stock)
+async function fetchLatestStockNews(symbol, companyName, preMatchedNewsMap, budget) {
   if (preMatchedNewsMap && preMatchedNewsMap.has(symbol)) {
     return preMatchedNewsMap.get(symbol);
   }
 
-  const kvKey = `news_5m_${symbol}`;
-  const cached = await getCachedJson(env, kvKey);
+  const cacheKey = `news_5m_${symbol}`;
+  const cached = await getEdgeCache(cacheKey);
   if (cached && cached.title && cached.link) {
     return cached;
   }
@@ -443,53 +445,44 @@ async function fetchLatestStockNews(symbol, companyName, env, preMatchedNewsMap,
   fallbackSearchUrl.searchParams.set("ceid", "IN:en");
   const fallbackObj = { title: `${symbol} News`, link: fallbackSearchUrl.toString() };
 
-  // Stop external news fetches if subrequest budget is near Cloudflare's 50 limit
   if (budget.used >= budget.max) {
     return fallbackObj;
   }
 
-  const saveAndReturn = async (newsObj, ttl = NEWS_CACHE_TTL_SECONDS) => {
-    if (newsObj) {
-      await setCachedJson(env, kvKey, newsObj, ttl);
-    }
-    return newsObj;
-  };
+  // 1 subrequest: Yahoo Finance Search API
+  try {
+    budget.used++;
+    const searchUrl = new URL("/v1/finance/search", `https://${YAHOO_HOST}`);
+    searchUrl.searchParams.set("q", `${symbol}.NS`);
+    searchUrl.searchParams.set("newsCount", "2");
+    searchUrl.searchParams.set("quotesCount", "0");
 
-  const cleanName = cleanCompanyBaseName(companyName || symbol);
-  const queryTerm = cleanName && cleanName.toUpperCase() !== symbol ? `${cleanName} ${symbol} NSE` : `${symbol} NSE stock`;
-
-  // Tier 1: Yahoo Finance Search API (1 subrequest)
-  if (budget.used < budget.max) {
-    try {
-      budget.used++;
-      const searchUrl = new URL("/v1/finance/search", `https://${YAHOO_HOST}`);
-      searchUrl.searchParams.set("q", `${symbol}.NS`);
-      searchUrl.searchParams.set("newsCount", "2");
-      searchUrl.searchParams.set("quotesCount", "0");
-
-      const res = await fetch(searchUrl.toString(), {
-        headers: {
-          "User-Agent": BROWSER_HEADERS["User-Agent"],
-          "Accept": "application/json"
-        }
-      });
-
-      if (res.ok) {
-        const json = await res.json();
-        const topItem = json?.news?.[0];
-        if (topItem?.title && topItem?.link) {
-          const title = String(topItem.title).trim();
-          const shortTitle = title.length > 36 ? `${title.slice(0, 33)}...` : title;
-          return await saveAndReturn({ title: shortTitle, link: String(topItem.link).trim() });
-        }
+    const res = await fetch(searchUrl.toString(), {
+      headers: {
+        "User-Agent": BROWSER_HEADERS["User-Agent"],
+        "Accept": "application/json"
       }
-    } catch (_) {}
-  }
+    });
 
-  // Tier 2: Bing News India RSS (1 subrequest)
-  if (budget.used < budget.max) {
+    if (res.ok) {
+      const json = await res.json();
+      const topItem = json?.news?.[0];
+      if (topItem?.title && topItem?.link) {
+        const title = String(topItem.title).trim();
+        const shortTitle = title.length > 36 ? `${title.slice(0, 33)}...` : title;
+        const newsObj = { title: shortTitle, link: String(topItem.link).trim() };
+        await setEdgeCache(cacheKey, newsObj, NEWS_CACHE_TTL_SECONDS);
+        return newsObj;
+      }
+    }
+  } catch (_) {}
+
+  // Fallback to Bing News RSS only if we still have plenty of budget (>= 10 subrequests spare)
+  if (budget.used + 10 <= budget.max) {
     try {
       budget.used++;
+      const cleanName = cleanCompanyBaseName(companyName || symbol);
+      const queryTerm = cleanName && cleanName.toUpperCase() !== symbol ? `${cleanName} ${symbol} NSE` : `${symbol} NSE stock`;
       const bingUrl = new URL("/news/search", `https://${BING_NEWS_HOST}`);
       bingUrl.searchParams.set("q", `${queryTerm} share price news`);
       bingUrl.searchParams.set("format", "rss");
@@ -520,7 +513,9 @@ async function fetchLatestStockNews(symbol, companyName, env, preMatchedNewsMap,
 
             if (cleanTitle && cleanLink.startsWith("http")) {
               const shortTitle = cleanTitle.length > 36 ? `${cleanTitle.slice(0, 33)}...` : cleanTitle;
-              return await saveAndReturn({ title: shortTitle, link: cleanLink });
+              const newsObj = { title: shortTitle, link: cleanLink };
+              await setEdgeCache(cacheKey, newsObj, NEWS_CACHE_TTL_SECONDS);
+              return newsObj;
             }
           }
         }
@@ -528,7 +523,8 @@ async function fetchLatestStockNews(symbol, companyName, env, preMatchedNewsMap,
     } catch (_) {}
   }
 
-  return await saveAndReturn(fallbackObj, 120);
+  await setEdgeCache(cacheKey, fallbackObj, 120);
+  return fallbackObj;
 }
 
 async function fetchAllMarketMovers(env, indexName = DEFAULT_INDEX, budget) {
@@ -690,7 +686,7 @@ function formatStockLine(stock, rank, analysis, newsMap) {
   );
 }
 
-async function buildTelegramMessages(gainers, losers, prevStateMap = {}, label = DEFAULT_INDEX, maxLimit = DEFAULT_LIMIT, env, preMatchedNewsMap, budget) {
+async function buildTelegramMessages(gainers, losers, prevStateMap = {}, label = DEFAULT_INDEX, maxLimit = DEFAULT_LIMIT, preMatchedNewsMap, budget) {
   const timeIst = new Date().toLocaleString("en-IN", {
     timeZone: "Asia/Kolkata",
     hour: "2-digit",
@@ -727,9 +723,8 @@ async function buildTelegramMessages(gainers, losers, prevStateMap = {}, label =
   }
 
   const newsMap = new Map();
-  // Fetch sequentially in small batches so budget.used is strictly enforced
   for (const st of uniqueStockMap.values()) {
-    const news = await fetchLatestStockNews(st.symbol, st.companyName, env, preMatchedNewsMap, budget);
+    const news = await fetchLatestStockNews(st.symbol, st.companyName, preMatchedNewsMap, budget);
     if (news) {
       newsMap.set(st.symbol, news);
     }
@@ -809,8 +804,8 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/send-now") {
-      // Reserve 5 subrequests for Telegram sendMessage calls so total stays strictly <= 44 (under Cloudflare's 50 limit)
-      const budget = { used: 0, max: 42 };
+      // Strictly keep total external + KV operations <= 40 (well under Cloudflare's 50 subrequest limit)
+      const budget = { used: 0, max: 34 };
       try {
         const indexName = url.searchParams.get("index") || DEFAULT_INDEX;
         const limit = Math.min(Number(url.searchParams.get("limit") || DEFAULT_LIMIT), 50);
@@ -820,26 +815,31 @@ export default {
           return Response.json({ status: "empty", source, subrequestsUsed: budget.used, message: "No clean EQ movers returned" });
         }
 
-        const prevStateMap = env.MARKET_KV ? (await env.MARKET_KV.get("prev_snap", "json")) || {} : {};
+        let prevStateMap = {};
+        if (env.MARKET_KV && budget.used < budget.max) {
+          budget.used++;
+          prevStateMap = (await env.MARKET_KV.get("prev_snap", "json")) || {};
+        }
+
         const { messages, nextStateMap, newsAttached, gainersCount, losersCount } = await buildTelegramMessages(
           gainers,
           losers,
           prevStateMap,
           source,
           limit,
-          env,
           preMatchedNewsMap,
           budget
         );
 
-        if (env.MARKET_KV) {
+        if (env.MARKET_KV && budget.used < budget.max) {
+          budget.used++;
           await env.MARKET_KV.put("prev_snap", JSON.stringify(nextStateMap));
         }
 
         const telegram = await sendTelegramMessages(env, messages, budget);
         return Response.json({
           status: "ok",
-          version: "v19-subrequest-budget-safe",
+          version: "v20-kv-counted-subrequest-safe",
           source,
           nseUniverseScanned: universeCount,
           gainersMatched: gainersCount,
@@ -856,7 +856,7 @@ export default {
 
     return Response.json({
       status: "ok",
-      version: "v19-subrequest-budget-safe",
+      version: "v20-kv-counted-subrequest-safe",
       defaultIndex: DEFAULT_INDEX,
       defaultLimit: DEFAULT_LIMIT,
       rssCacheSeconds: NEWS_CACHE_TTL_SECONDS,
@@ -869,23 +869,28 @@ export default {
 
     ctx.waitUntil(
       (async () => {
-        const budget = { used: 0, max: 42 };
+        const budget = { used: 0, max: 34 };
         try {
           const { source, gainers, losers, preMatchedNewsMap } = await fetchAllMarketMovers(env, DEFAULT_INDEX, budget);
           if (gainers.length || losers.length) {
-            const prevStateMap = env.MARKET_KV ? (await env.MARKET_KV.get("prev_snap", "json")) || {} : {};
+            let prevStateMap = {};
+            if (env.MARKET_KV && budget.used < budget.max) {
+              budget.used++;
+              prevStateMap = (await env.MARKET_KV.get("prev_snap", "json")) || {};
+            }
+
             const { messages, nextStateMap, gainersCount, losersCount } = await buildTelegramMessages(
               gainers,
               losers,
               prevStateMap,
               source,
               DEFAULT_LIMIT,
-              env,
               preMatchedNewsMap,
               budget
             );
 
-            if (env.MARKET_KV) {
+            if (env.MARKET_KV && budget.used < budget.max) {
+              budget.used++;
               await env.MARKET_KV.put("prev_snap", JSON.stringify(nextStateMap));
             }
 
