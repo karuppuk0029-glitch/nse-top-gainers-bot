@@ -157,6 +157,31 @@ async function setCachedJson(env, key, data, ttlSeconds, budget) {
   await setEdgeCache(key, data, ttlSeconds);
 }
 
+// Alternates between Top High (Gainers) and Top Low (Losers) every 2.5 minutes inside a 5-minute cycle
+async function resolveCycleMode(env, budget, forcedMode) {
+  if (forcedMode === "high" || forcedMode === "low") {
+    return forcedMode;
+  }
+
+  // Time-slot fallback (2.5 min = 150,000 ms): even slots = "high", odd slots = "low"
+  const timeSlotMode = Math.floor(Date.now() / 150000) % 2 === 0 ? "high" : "low";
+
+  if (env.MARKET_KV && budget.used + 2 <= budget.max) {
+    try {
+      budget.used++;
+      const lastMode = await env.MARKET_KV.get("cycle_turn_mode_v1");
+      const nextMode = lastMode === "high" ? "low" : "high";
+      budget.used++;
+      await env.MARKET_KV.put("cycle_turn_mode_v1", nextMode);
+      return nextMode;
+    } catch (_) {
+      return timeSlotMode;
+    }
+  }
+
+  return timeSlotMode;
+}
+
 async function getAllNseEquities(env, budget) {
   const kvKey = "nse_all_eq_master_v1";
   const cached = await getCachedJson(env, kvKey, budget);
@@ -352,7 +377,7 @@ async function fetchBatchYahooQuotes(symbols, budget) {
     return results
       .filter((q) => String(q?.symbol || "").endsWith(".NS"))
       .map(mapYahooQuote)
-      .filter((item) => isAllowedEquity(item) && item.ltp > 0 && item.perChange > 0);
+      .filter((item) => isAllowedEquity(item) && item.ltp > 0);
   } catch (e) {
     return [];
   }
@@ -388,18 +413,18 @@ async function fetchFromNSEIndices(indexName = DEFAULT_INDEX, budget) {
 
   const json = await res.json();
   return (json?.data || [])
-    .filter((item) => item?.priority !== 1 && isAllowedEquity(item) && parseCleanNumber(item.pChange) > 0)
+    .filter((item) => item?.priority !== 1 && isAllowedEquity(item))
     .map(mapNSEItem);
 }
 
-async function fetchFromYahooIndia(budget) {
+async function fetchYahooPredefined(scrId, budget) {
   if (budget.used >= budget.max) return [];
   budget.used++;
   const yahooUrl = new URL("/v1/finance/screener/predefined/saved", `https://${YAHOO_HOST}`);
   yahooUrl.searchParams.set("formatted", "false");
   yahooUrl.searchParams.set("lang", "en-IN");
   yahooUrl.searchParams.set("region", "IN");
-  yahooUrl.searchParams.set("scrIds", "day_gainers_in");
+  yahooUrl.searchParams.set("scrIds", scrId);
   yahooUrl.searchParams.set("count", "150");
 
   const res = await fetch(yahooUrl.toString(), {
@@ -415,7 +440,7 @@ async function fetchFromYahooIndia(budget) {
   return quotes
     .filter((q) => String(q?.symbol || "").endsWith(".NS"))
     .map(mapYahooQuote)
-    .filter((item) => isAllowedEquity(item) && item.perChange > 0);
+    .filter((item) => isAllowedEquity(item));
 }
 
 async function fetchLatestStockNews(symbol, companyName, preMatchedNewsMap, budget) {
@@ -516,7 +541,7 @@ async function fetchLatestStockNews(symbol, companyName, preMatchedNewsMap, budg
   return fallbackObj;
 }
 
-async function fetchAllTopGainers(env, indexName = DEFAULT_INDEX, budget) {
+async function fetchSideMovers(env, indexName = DEFAULT_INDEX, mode = "high", budget) {
   const [allEquities, indexResult] = await Promise.all([
     getAllNseEquities(env, budget),
     (async () => {
@@ -528,7 +553,8 @@ async function fetchAllTopGainers(env, indexName = DEFAULT_INDEX, budget) {
       } catch (err) {
         console.warn("Primary NSE index fetch failed, using Yahoo fallback:", err.message);
       }
-      const yahooList = await fetchFromYahooIndia(budget);
+      const scrId = mode === "high" ? "day_gainers_in" : "day_losers_in";
+      const yahooList = await fetchYahooPredefined(scrId, budget);
       return { items: yahooList, baseLabel: "NSE via Yahoo Feed" };
     })()
   ]);
@@ -557,17 +583,19 @@ async function fetchAllTopGainers(env, indexName = DEFAULT_INDEX, budget) {
     }
   }
 
-  const gainers = Array.from(mergedMap.values())
-    .filter((item) => item.perChange > 0)
-    .sort((a, b) => b.perChange - a.perChange);
+  const allItems = Array.from(mergedMap.values());
+  const stocks =
+    mode === "high"
+      ? allItems.filter((item) => item.perChange > 0).sort((a, b) => b.perChange - a.perChange)
+      : allItems.filter((item) => item.perChange < 0).sort((a, b) => a.perChange - b.perChange);
 
-  const universeCount = allEquities.length || gainers.length;
+  const universeCount = allEquities.length || allItems.length;
   const sourceLabel = `${indexResult.baseLabel} • ${universeCount} NSE EQ Scanned`;
 
   return {
     source: sourceLabel,
     universeCount,
-    gainers,
+    stocks,
     preMatchedNewsMap
   };
 }
@@ -575,6 +603,7 @@ async function fetchAllTopGainers(env, indexName = DEFAULT_INDEX, budget) {
 function analyzeStock(stock, prevSnap) {
   const ltp = parseCleanNumber(stock.ltp);
   const pct = parseCleanNumber(stock.perChange);
+  const absPct = Math.abs(pct);
   const open = parseCleanNumber(stock.open_price || ltp);
   const high = parseCleanNumber(stock.high_price || ltp);
   const low = parseCleanNumber(stock.low_price || ltp);
@@ -605,13 +634,14 @@ function analyzeStock(stock, prevSnap) {
     flowStatus = isBuyDominant ? "Buy▲🟢 Sell▼🔴" : "Buy▼🔴 Sell▲🟢";
   }
 
+  const isStrongIntradayMove = pct >= 0 ? buyRatio >= 0.60 : buyRatio <= 0.40;
   const isIntradayPick =
     ltp >= 100 &&
     ltp <= 1500 &&
     isHighVol &&
-    buyRatio >= 0.60 &&
-    pct >= 5.0 &&
-    pct <= 16.0;
+    isStrongIntradayMove &&
+    absPct >= 5.0 &&
+    absPct <= 16.0;
 
   const yearHigh = parseCleanNumber(stock.yearHigh);
   const twoHundredDMA = parseCleanNumber(stock.twoHundredDayAvg);
@@ -639,7 +669,8 @@ function analyzeStock(stock, prevSnap) {
 function formatStockLine(stock, rank, analysis, newsMap) {
   const sym = escapeHtml(stock.symbol);
   const ltp = parseCleanNumber(stock.ltp).toFixed(2);
-  const pct = parseCleanNumber(stock.perChange).toFixed(2);
+  const rawPct = parseCleanNumber(stock.perChange);
+  const pctStr = rawPct >= 0 ? `+${rawPct.toFixed(2)}%` : `${rawPct.toFixed(2)}%`;
   const prevClose = parseCleanNumber(stock.prev_price).toFixed(2);
   const high = parseCleanNumber(stock.high_price || stock.ltp).toFixed(2);
   const low = parseCleanNumber(stock.low_price || stock.ltp).toFixed(2);
@@ -661,12 +692,12 @@ function formatStockLine(stock, rank, analysis, newsMap) {
   }
 
   return (
-    `${rank}. <b>${sym}</b>${pickTag} ₹${ltp} (<b>+${pct}%</b>) | P:${prevClose} H:${high} L:${low}\n` +
+    `${rank}. <b>${sym}</b>${pickTag} ₹${ltp} (<b>${pctStr}</b>) | P:${prevClose} H:${high} L:${low}\n` +
     `   Vol:${formatIndianVol(analysis.vol)}${analysis.volBadge} | ${analysis.flowStatus}${newsPart}\n`
   );
 }
 
-async function buildTelegramMessages(gainers, prevStateMap = {}, label = DEFAULT_INDEX, maxLimit = DEFAULT_LIMIT, preMatchedNewsMap, budget) {
+async function buildTelegramMessages(stocks, prevStateMap = {}, label = DEFAULT_INDEX, maxLimit = DEFAULT_LIMIT, mode = "high", preMatchedNewsMap, budget) {
   const timeIst = new Date().toLocaleString("en-IN", {
     timeZone: "Asia/Kolkata",
     hour: "2-digit",
@@ -676,32 +707,38 @@ async function buildTelegramMessages(gainers, prevStateMap = {}, label = DEFAULT
     month: "short"
   });
 
-  const nextStateMap = {};
-  const qualifiedGainers = [];
+  const nextStateMap = { ...prevStateMap };
+  const qualified = [];
 
-  for (const s of gainers) {
+  for (const s of stocks) {
     const analysis = analyzeStock(s, prevStateMap[s.symbol]);
     nextStateMap[s.symbol] = { vol: analysis.vol, ltp: analysis.ltp };
     if (analysis.isIntradayPick || analysis.isLongTermPick) {
-      qualifiedGainers.push({ stock: s, analysis });
+      qualified.push({ stock: s, analysis });
     }
-    if (qualifiedGainers.length >= maxLimit) break;
+    if (qualified.length >= maxLimit) break;
   }
 
-  const newsTargets = qualifiedGainers.slice(0, MAX_NEWS_LOOKUPS_PER_RUN);
   const newsMap = new Map();
-
-  for (const { stock: st } of newsTargets) {
-    const news = await fetchLatestStockNews(st.symbol, st.companyName, preMatchedNewsMap, budget);
+  let lookups = 0;
+  for (const { stock } of qualified) {
+    if (lookups >= MAX_NEWS_LOOKUPS_PER_RUN && !preMatchedNewsMap.has(stock.symbol)) continue;
+    if (!preMatchedNewsMap.has(stock.symbol)) lookups++;
+    const news = await fetchLatestStockNews(stock.symbol, stock.companyName, preMatchedNewsMap, budget);
     if (news) {
-      newsMap.set(st.symbol, news);
+      newsMap.set(stock.symbol, news);
     }
   }
 
-  const mainHeader = `🟢 <b>NSE Top Gainers — Intraday & Long-Term [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
-  const contHeader = `🟢 <b>NSE Top Gainers (Cont.)</b> • ${timeIst} IST\n\n`;
-  const MAX_TG_CHARS = 3950;
+  const isHigh = mode === "high";
+  const mainHeader = isHigh
+    ? `🟢 <b>TOP HIGH 50 GAINERS (+%) — Intraday & Long [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`
+    : `🔴 <b>TOP LOW 50 DECREASERS (-%) — Intraday & Long [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
+  const contHeader = isHigh
+    ? `🟢 <b>TOP HIGH GAINERS (Cont.)</b> • ${timeIst} IST\n\n`
+    : `🔴 <b>TOP LOW DECREASERS (Cont.)</b> • ${timeIst} IST\n\n`;
 
+  const MAX_TG_CHARS = 3950;
   const messages = [];
   let currentMsg = mainHeader;
 
@@ -714,12 +751,16 @@ async function buildTelegramMessages(gainers, prevStateMap = {}, label = DEFAULT
     }
   };
 
-  if (qualifiedGainers.length > 0) {
-    qualifiedGainers.forEach(({ stock, analysis }, idx) => {
+  if (qualified.length > 0) {
+    qualified.forEach(({ stock, analysis }, idx) => {
       appendBlock(formatStockLine(stock, idx + 1, analysis, newsMap));
     });
   } else {
-    appendBlock(`⚪ No gainers currently meet the <b>INTRADAY</b> or <b>LONG</b> criteria.`);
+    appendBlock(
+      isHigh
+        ? `⚪ No Top High (+%) stocks currently meet the <b>INTRADAY</b> or <b>LONG</b> criteria.`
+        : `⚪ No Top Low (-%) stocks currently meet the <b>INTRADAY</b> or <b>LONG</b> criteria.`
+    );
   }
 
   if (currentMsg.trim().length > 0) {
@@ -730,7 +771,7 @@ async function buildTelegramMessages(gainers, prevStateMap = {}, label = DEFAULT
     messages,
     nextStateMap,
     newsAttached: newsMap.size,
-    gainersCount: qualifiedGainers.length
+    matchedCount: qualified.length
   };
 }
 
@@ -764,10 +805,19 @@ export default {
       try {
         const indexName = url.searchParams.get("index") || DEFAULT_INDEX;
         const limit = Math.min(Number(url.searchParams.get("limit") || DEFAULT_LIMIT), 50);
-        const { source, universeCount, gainers, preMatchedNewsMap } = await fetchAllTopGainers(env, indexName, budget);
+        const forcedMode = url.searchParams.get("mode"); // optional ?mode=high or ?mode=low
+        const mode = await resolveCycleMode(env, budget, forcedMode);
 
-        if (!gainers.length) {
-          return Response.json({ status: "empty", source, subrequestsUsed: budget.used, message: "No clean EQ gainers returned" });
+        const { source, universeCount, stocks, preMatchedNewsMap } = await fetchSideMovers(env, indexName, mode, budget);
+
+        if (!stocks.length) {
+          return Response.json({
+            status: "empty",
+            mode,
+            source,
+            subrequestsUsed: budget.used,
+            message: `No clean EQ ${mode === "high" ? "gainers" : "decreasers"} returned`
+          });
         }
 
         let prevStateMap = {};
@@ -776,11 +826,12 @@ export default {
           prevStateMap = (await env.MARKET_KV.get("prev_snap", "json")) || {};
         }
 
-        const { messages, nextStateMap, newsAttached, gainersCount } = await buildTelegramMessages(
-          gainers,
+        const { messages, nextStateMap, newsAttached, matchedCount } = await buildTelegramMessages(
+          stocks,
           prevStateMap,
           source,
           limit,
+          mode,
           preMatchedNewsMap,
           budget
         );
@@ -793,10 +844,12 @@ export default {
         const telegram = await sendTelegramMessages(env, messages, budget);
         return Response.json({
           status: "ok",
-          version: "v21-top-gainers-only-50",
+          version: "v23-5min-alternating-high50-low50",
+          cycleSlot: mode === "high" ? "First 2.5 min -> TOP HIGH 50 (+%)" : "Next 2.5 min -> TOP LOW 50 (-%)",
+          mode,
           source,
           nseUniverseScanned: universeCount,
-          gainersMatched: gainersCount,
+          matchedCount,
           newsAttached,
           subrequestsUsed: budget.used,
           parts: messages.length,
@@ -809,11 +862,11 @@ export default {
 
     return Response.json({
       status: "ok",
-      version: "v21-top-gainers-only-50",
+      version: "v23-5min-alternating-high50-low50",
+      schedulePlan: "5-min cycle: First 2.5 min TOP HIGH 50 (+%), Next 2.5 min TOP LOW 50 (-%)",
       defaultIndex: DEFAULT_INDEX,
       defaultLimit: DEFAULT_LIMIT,
-      rssCacheSeconds: NEWS_CACHE_TTL_SECONDS,
-      usage: "/send-now"
+      usage: "/send-now (or /send-now?mode=high | /send-now?mode=low)"
     });
   },
 
@@ -824,19 +877,22 @@ export default {
       (async () => {
         const budget = { used: 0, max: 34 };
         try {
-          const { source, gainers, preMatchedNewsMap } = await fetchAllTopGainers(env, DEFAULT_INDEX, budget);
-          if (gainers.length) {
+          const mode = await resolveCycleMode(env, budget, null);
+          const { source, stocks, preMatchedNewsMap } = await fetchSideMovers(env, DEFAULT_INDEX, mode, budget);
+
+          if (stocks.length) {
             let prevStateMap = {};
             if (env.MARKET_KV && budget.used < budget.max) {
               budget.used++;
               prevStateMap = (await env.MARKET_KV.get("prev_snap", "json")) || {};
             }
 
-            const { messages, nextStateMap, gainersCount } = await buildTelegramMessages(
-              gainers,
+            const { messages, nextStateMap, matchedCount } = await buildTelegramMessages(
+              stocks,
               prevStateMap,
               source,
               DEFAULT_LIMIT,
+              mode,
               preMatchedNewsMap,
               budget
             );
@@ -846,7 +902,7 @@ export default {
               await env.MARKET_KV.put("prev_snap", JSON.stringify(nextStateMap));
             }
 
-            if (gainersCount > 0) {
+            if (matchedCount > 0) {
               await sendTelegramMessages(env, messages, budget);
             }
           }
