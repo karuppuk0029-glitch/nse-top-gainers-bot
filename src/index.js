@@ -3,7 +3,7 @@ const DEFAULT_LIMIT = 50;
 const HIGH_VOL_THRESHOLD = 500000;
 const NEWS_CACHE_TTL_SECONDS = 300;
 const EQUITY_LIST_TTL_SECONDS = 86400;
-const MAX_NEWS_LOOKUPS_PER_RUN = 14;
+const MAX_NEWS_LOOKUPS_PER_RUN = 10;
 
 const BLOCKED_SERIES = new Set([
   "BE", "BL", "BT", "BZ", "GC", "IL", "IQ", "IT",
@@ -141,20 +141,26 @@ async function setEdgeCache(key, data, ttlSeconds) {
 }
 
 async function getCachedJson(env, key, budget) {
+  const edgeVal = await getEdgeCache(key);
+  if (edgeVal !== null) return edgeVal;
+
   if (env.MARKET_KV && budget && budget.used < budget.max) {
     budget.used++;
     const kvVal = await env.MARKET_KV.get(key, "json");
-    if (kvVal !== null) return kvVal;
+    if (kvVal !== null) {
+      await setEdgeCache(key, kvVal, 120);
+      return kvVal;
+    }
   }
-  return await getEdgeCache(key);
+  return null;
 }
 
 async function setCachedJson(env, key, data, ttlSeconds, budget) {
+  await setEdgeCache(key, data, ttlSeconds);
   if (env.MARKET_KV && budget && budget.used < budget.max) {
     budget.used++;
     await env.MARKET_KV.put(key, JSON.stringify(data), { expirationTtl: ttlSeconds });
   }
-  await setEdgeCache(key, data, ttlSeconds);
 }
 
 async function getAllNseEquities(env, budget) {
@@ -789,7 +795,8 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/send-now") {
-      const budget = { used: 0, max: 34 };
+      // Reserve 16 subrequests out of Cloudflare's 50 free limit for KV + Telegram delivery
+      const budget = { used: 0, max: 30 };
       try {
         const indexName = url.searchParams.get("index") || DEFAULT_INDEX;
         const limit = Math.min(Number(url.searchParams.get("limit") || DEFAULT_LIMIT), 50);
@@ -830,7 +837,7 @@ export default {
         const telegram = await sendTelegramMessages(env, messages, budget);
         return Response.json({
           status: "ok",
-          version: "v28-top-high-1to50-gain-1to5pct-below-pct",
+          version: "v29-top-high-1to50-subrequest-safe",
           mode: "high",
           gainRangePct: "1.0% to 5.0%",
           source,
@@ -848,7 +855,7 @@ export default {
 
     return Response.json({
       status: "ok",
-      version: "v28-top-high-1to50-gain-1to5pct-below-pct",
+      version: "v29-top-high-1to50-subrequest-safe",
       mode: "TOP HIGH 1–50 GAINERS (+1.0% TO +5.0%)",
       defaultIndex: DEFAULT_INDEX,
       defaultLimit: DEFAULT_LIMIT,
@@ -861,7 +868,7 @@ export default {
 
     ctx.waitUntil(
       (async () => {
-        const budget = { used: 0, max: 34 };
+        const budget = { used: 0, max: 30 };
         try {
           const { source, stocks, preMatchedNewsMap } = await fetchTopGainers(env, DEFAULT_INDEX, budget);
 
