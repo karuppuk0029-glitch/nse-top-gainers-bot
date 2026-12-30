@@ -7,6 +7,9 @@ const MAX_NEWS_LOOKUPS_PER_RUN = 6;
 const MAX_NEWS_AGE_HOURS = 36;
 const RUN_LOCK_SECONDS = 45;
 
+const MIN_GAIN_PCT = 0.0;
+const MAX_GAIN_PCT = 5.0;
+
 const BLOCKED_SERIES = new Set([
   "BE", "BL", "BT", "BZ", "GC", "IL", "IQ", "IT",
   "N1", "N2", "N3", "N4", "N5", "N6", "N7", "N8", "N9", "NO",
@@ -115,7 +118,7 @@ function isAllowedEquity(item) {
 function getTodayISTKey() {
   const now = new Date();
   const istString = now.toLocaleString("en-CA", { timeZone: "Asia/Kolkata" });
-  return `sent_good_news_5max_${istString.slice(0, 10)}`;
+  return `sent_good_news_0to5_${istString.slice(0, 10)}`;
 }
 
 function isMarketOpenIST() {
@@ -634,8 +637,9 @@ async function fetchTopGainers(env, indexName = DEFAULT_INDEX, budget) {
   }
 
   const allItems = Array.from(mergedMap.values());
+  // Include 0.0% to +5.0% gainers
   const stocks = allItems
-    .filter((item) => item.perChange >= 0.5 && item.perChange <= 5.0)
+    .filter((item) => item.perChange >= MIN_GAIN_PCT && item.perChange <= MAX_GAIN_PCT)
     .sort((a, b) => {
       const aHasNews = preMatchedNewsMap.has(a.symbol) ? 1 : 0;
       const bHasNews = preMatchedNewsMap.has(b.symbol) ? 1 : 0;
@@ -694,8 +698,8 @@ function analyzeStock(stock, prevSnap) {
     ltp >= 50 &&
     isHighVol &&
     isStrongIntradayMove &&
-    pct >= 0.5 &&
-    pct <= 5.0;
+    pct >= MIN_GAIN_PCT &&
+    pct <= MAX_GAIN_PCT;
 
   const yearHigh = parseCleanNumber(stock.yearHigh);
   const twoHundredDMA = parseCleanNumber(stock.twoHundredDayAvg);
@@ -713,15 +717,15 @@ function analyzeStock(stock, prevSnap) {
 
   const isLongTermPick =
     ltp >= 50 &&
-    pct >= 0.5 &&
-    pct <= 5.0 &&
+    pct >= MIN_GAIN_PCT &&
+    pct <= MAX_GAIN_PCT &&
     aboveLongTrend &&
     healthyFundamentals;
 
   return { vol, volBadge, flowStatus, ltp, belowHighPct, isIntradayPick, isLongTermPick };
 }
 
-function formatStockLine(stock, rank, analysis, newsObj) {
+function formatStockLine(stock, rank, analysis, newsObj, isAlreadyHit = false) {
   const sym = escapeHtml(stock.symbol);
   const ltp = parseCleanNumber(stock.ltp).toFixed(2);
   const rawPct = parseCleanNumber(stock.perChange);
@@ -742,16 +746,17 @@ function formatStockLine(stock, rank, analysis, newsObj) {
     pickTag = " 🏛️<b>LONG</b>";
   }
 
+  const hitTag = isAlreadyHit ? " 🔁<b>HIT</b>" : "";
   const safeTitle = escapeHtml(newsObj.title);
   const newsPart = `📰 <a href="${newsObj.link}">${safeTitle} 🔗</a>`;
 
   return (
-    `${rank}. <b>${sym}</b>${pickTag} ₹${ltp} (<b>${pctStr}</b>) | 📉 Below High: <b>${belowPctStr}</b> | P:${prevClose} H:${high} L:${low}\n` +
+    `${rank}. <b>${sym}</b>${pickTag}${hitTag} ₹${ltp} (<b>${pctStr}</b>) | 📉 Below High: <b>${belowPctStr}</b> | P:${prevClose} H:${high} L:${low}\n` +
     `   Vol:${formatIndianVol(analysis.vol)}${analysis.volBadge} | ${analysis.flowStatus} | ${newsPart}\n`
   );
 }
 
-async function buildTelegramMessages(stocks, prevStateMap = {}, sentTodaySet = new Set(), skipDedupe = false, label = DEFAULT_INDEX, maxLimit = DEFAULT_LIMIT, preMatchedNewsMap, budget) {
+async function buildTelegramMessages(stocks, prevStateMap = {}, sentTodaySet = new Set(), label = DEFAULT_INDEX, maxLimit = DEFAULT_LIMIT, preMatchedNewsMap, budget) {
   const timeIst = new Date().toLocaleString("en-IN", {
     timeZone: "Asia/Kolkata",
     hour: "2-digit",
@@ -763,6 +768,7 @@ async function buildTelegramMessages(stocks, prevStateMap = {}, sentTodaySet = n
 
   const nextStateMap = { ...prevStateMap };
   const newlySentSymbols = [];
+  const allQualifiedSymbols = [];
   const qualified = [];
   let lookups = 0;
 
@@ -770,26 +776,29 @@ async function buildTelegramMessages(stocks, prevStateMap = {}, sentTodaySet = n
     const analysis = analyzeStock(s, prevStateMap[s.symbol]);
     nextStateMap[s.symbol] = { vol: analysis.vol, ltp: analysis.ltp };
 
-    if (!skipDedupe && sentTodaySet.has(s.symbol)) {
-      continue;
-    }
-
+    const isAlreadyHit = sentTodaySet.has(s.symbol);
     const hasPreMatched = preMatchedNewsMap.has(s.symbol);
-    if (!hasPreMatched && lookups >= MAX_NEWS_LOOKUPS_PER_RUN) {
+
+    if (!hasPreMatched && !isAlreadyHit && lookups >= MAX_NEWS_LOOKUPS_PER_RUN) {
       continue;
     }
-    if (!hasPreMatched) lookups++;
+    if (!hasPreMatched && !isAlreadyHit) {
+      lookups++;
+    }
 
     const goodNews = await fetchVerifiedGoodNews(s.symbol, s.companyName, preMatchedNewsMap, budget);
     if (!goodNews) continue;
 
-    qualified.push({ stock: s, analysis, newsObj: goodNews });
-    newlySentSymbols.push(s.symbol);
+    qualified.push({ stock: s, analysis, newsObj: goodNews, isAlreadyHit });
+    allQualifiedSymbols.push(s.symbol);
+    if (!isAlreadyHit) {
+      newlySentSymbols.push(s.symbol);
+    }
 
     if (qualified.length >= maxLimit) break;
   }
 
-  const mainHeader = `🟢 <b>GOOD NEWS STOCKS ONLY (+0.5% to +5.0% Max) [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
+  const mainHeader = `🟢 <b>GOOD NEWS STOCKS ONLY (0.0% to +5.0% Max) [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
   const contHeader = `🟢 <b>GOOD NEWS STOCKS (Cont.)</b> • ${timeIst} IST\n\n`;
 
   const MAX_TG_CHARS = 3950;
@@ -806,11 +815,11 @@ async function buildTelegramMessages(stocks, prevStateMap = {}, sentTodaySet = n
   };
 
   if (qualified.length > 0) {
-    qualified.forEach(({ stock, analysis, newsObj }, idx) => {
-      appendBlock(formatStockLine(stock, idx + 1, analysis, newsObj));
+    qualified.forEach(({ stock, analysis, newsObj, isAlreadyHit }, idx) => {
+      appendBlock(formatStockLine(stock, idx + 1, analysis, newsObj, isAlreadyHit));
     });
   } else {
-    appendBlock(`⚪ No new NSE gainers (+0.5% to +5.0%) with verified fundamental <b>Good News</b> right now.`);
+    appendBlock(`⚪ No NSE gainers (0.0% to +5.0%) with verified fundamental <b>Good News</b> right now.`);
   }
 
   if (currentMsg.trim().length > 0) {
@@ -821,6 +830,7 @@ async function buildTelegramMessages(stocks, prevStateMap = {}, sentTodaySet = n
     messages,
     nextStateMap,
     newlySentSymbols,
+    allQualifiedSymbols,
     matchedCount: qualified.length
   };
 }
@@ -874,10 +884,11 @@ export default {
           return Response.json({
             status: "empty",
             mode: "good-news-only",
-            maxGainPct: 5.0,
+            minGainPct: MIN_GAIN_PCT,
+            maxGainPct: MAX_GAIN_PCT,
             source,
             subrequestsUsed: budget.used,
-            message: "No clean EQ gainers (+0.5% to +5.0%) returned"
+            message: "No clean EQ gainers (0.0% to +5.0%) returned"
           });
         }
 
@@ -894,11 +905,10 @@ export default {
 
         const sentTodaySet = new Set(sentTodayArr);
 
-        const { messages, nextStateMap, newlySentSymbols, matchedCount } = await buildTelegramMessages(
+        const { messages, nextStateMap, newlySentSymbols, allQualifiedSymbols, matchedCount } = await buildTelegramMessages(
           stocks,
           prevStateMap,
           sentTodaySet,
-          forceAll,
           source,
           limit,
           preMatchedNewsMap,
@@ -922,12 +932,14 @@ export default {
 
         return Response.json({
           status: "ok",
-          version: "v33-fresh-news-lock-max5pct",
-          mode: "GOOD NEWS STOCKS ONLY (+0.5% to +5.0% MAX)",
-          maxGainPct: 5.0,
+          version: "v35-0to5pct-keep-already-hit",
+          mode: "GOOD NEWS STOCKS ONLY (0.0% to +5.0% MAX, KEEP ALREADY HIT)",
+          minGainPct: MIN_GAIN_PCT,
+          maxGainPct: MAX_GAIN_PCT,
           source,
           nseUniverseScanned: universeCount,
           matchedCount,
+          allQualified: allQualifiedSymbols,
           newlyAlerted: newlySentSymbols,
           kvBound: Boolean(env.MARKET_KV),
           subrequestsUsed: budget.used,
@@ -942,11 +954,11 @@ export default {
 
     return Response.json({
       status: "ok",
-      version: "v33-fresh-news-lock-max5pct",
-      mode: "GOOD NEWS STOCKS ONLY (+0.5% TO +5.0% MAX)",
+      version: "v35-0to5pct-keep-already-hit",
+      mode: "GOOD NEWS STOCKS ONLY (0.0% TO +5.0% MAX, KEEP ALREADY HIT)",
       defaultIndex: DEFAULT_INDEX,
       kvBound: Boolean(env.MARKET_KV),
-      usage: "/send-now (or /send-now?force=1 to re-send today's already alerted stocks)"
+      usage: "/send-now"
     });
   },
 
@@ -980,7 +992,6 @@ export default {
               stocks,
               prevStateMap,
               sentTodaySet,
-              false,
               source,
               DEFAULT_LIMIT,
               preMatchedNewsMap,
