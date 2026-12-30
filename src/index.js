@@ -2,8 +2,9 @@ const DEFAULT_INDEX = "NIFTY TOTAL MARKET";
 const DEFAULT_LIMIT = 50;
 const HIGH_VOL_THRESHOLD = 500000;
 const MIN_PRICE_INR = 50;
-const MIN_PCT_CHANGE = 5.0; // Positive gainers only (> +5.0%)
-const MAX_PCT_CHANGE = 20.0; // Up to +20.0%
+const MIN_PCT_CHANGE = 0.0; // 0.0% minimum daily gain
+const MAX_PCT_CHANGE = 3.0; // +3.0% maximum daily gain
+const MAX_BELOW_HIGH_PCT = -5.0; // Must be at least -5.0% below today's high (-5%, -6%, -7%, -8%...)
 const PCT_STEP_UP_FOR_REPEAT = 0.50; // Re-alert same-day HIT only if gain increases by >= +0.50%
 const NEWS_CACHE_TTL_SECONDS = 300;
 const EQUITY_LIST_TTL_SECONDS = 86400;
@@ -107,6 +108,13 @@ function formatIndianVol(vol) {
   return String(vol);
 }
 
+function getBelowHighPct(item) {
+  const ltp = parseCleanNumber(item.ltp);
+  const high = parseCleanNumber(item.high_price || ltp);
+  if (high <= 0) return 0;
+  return ((ltp - high) / high) * 100;
+}
+
 function isAllowedEquity(item) {
   const symbol = String(item?.symbol || "").trim().toUpperCase();
   if (!symbol || symbol.includes(" ")) return false;
@@ -122,17 +130,20 @@ function isAllowedEquity(item) {
 function isQualifiedPositiveGainer(item) {
   const ltp = parseCleanNumber(item.ltp);
   const pct = parseCleanNumber(item.perChange);
+  const belowHighPct = getBelowHighPct(item);
+
   return (
     ltp >= MIN_PRICE_INR &&
-    pct > MIN_PCT_CHANGE &&
-    pct <= MAX_PCT_CHANGE
+    pct >= MIN_PCT_CHANGE &&
+    pct <= MAX_PCT_CHANGE &&
+    belowHighPct <= MAX_BELOW_HIGH_PCT
   );
 }
 
 function getTodayISTKey() {
   const now = new Date();
   const istString = now.toLocaleString("en-CA", { timeZone: "Asia/Kolkata" });
-  return `sent_nse_filings_news_pos5to20_${istString.slice(0, 10)}`;
+  return `sent_nse_filings_news_0to3_drop5_${istString.slice(0, 10)}`;
 }
 
 function formatNseDateIST(daysOffset = 0) {
@@ -917,7 +928,7 @@ async function fetchAllNseGoodNewsCandidates(env, indexName = DEFAULT_INDEX, bud
         }
       } catch (_) {}
       const yahooList = await fetchYahooPositiveGainersPool(budget);
-      return { items: yahooList, baseLabel: "ALL NSE EQ (+5% to +20%)" };
+      return { items: yahooList, baseLabel: "ALL NSE EQ (0% to +3%, Drop >= -5%)" };
     })(),
     fetchRotatingNseQuotesViaYahoo(allEquities, budget)
   ]);
@@ -944,7 +955,7 @@ async function fetchAllNseGoodNewsCandidates(env, indexName = DEFAULT_INDEX, bud
     }
   }
 
-  // Filter: Positive gainers only (+5.0% < %change <= +20.0%) and LTP >= ₹50
+  // Filter: 0.0% to +3.0% daily gainers AND dropped >= -5.0% from today's high (-5%, -6%, -7%, -8%...)
   const allItems = Array.from(mergedMap.values());
   const stocks = allItems
     .filter((item) => isAllowedEquity(item) && isQualifiedPositiveGainer(item))
@@ -952,7 +963,7 @@ async function fetchAllNseGoodNewsCandidates(env, indexName = DEFAULT_INDEX, bud
       const aHasNews = preMatchedNewsMap.has(a.symbol) ? 1 : 0;
       const bHasNews = preMatchedNewsMap.has(b.symbol) ? 1 : 0;
       if (bHasNews !== aHasNews) return bHasNews - aHasNews;
-      return b.perChange - a.perChange;
+      return getBelowHighPct(a) - getBelowHighPct(b);
     });
 
   const universeCount = allEquities.length || allItems.length;
@@ -1008,7 +1019,7 @@ function analyzeStock(stock, prevSnap) {
     ltp >= MIN_PRICE_INR &&
     isHighVol &&
     isStrongIntradayMove &&
-    pct > MIN_PCT_CHANGE;
+    pct >= MIN_PCT_CHANGE;
 
   const yearHigh = parseCleanNumber(stock.yearHigh);
   const twoHundredDMA = parseCleanNumber(stock.twoHundredDayAvg);
@@ -1060,7 +1071,7 @@ function formatStockLine(stock, rank, analysis, newsObj, isStepUpRepeat = false)
     : `📰 <a href="${newsObj.link}">${safeTitle} 🔗</a>`;
 
   return (
-    `${rank}. <b>${sym}</b>${pickTag}${hitTag} ₹${ltp} (<b>${pctStr}</b>) | 📉 Below High: <b>${belowPctStr}</b> | P:${prevClose} H:${high} L:${low}\n` +
+    `${rank}. <b>${sym}</b>${pickTag}${hitTag} ₹${ltp} (<b>${pctStr}</b>) | 🔻 Drop from Top: <b>${belowPctStr}</b> | Top:${high} P:${prevClose} L:${low}\n` +
     `   Vol:${formatIndianVol(analysis.vol)}${analysis.volBadge} | ${analysis.flowStatus}\n` +
     `   ${newsPart}\n\n`
   );
@@ -1071,7 +1082,7 @@ function normalizeSentTodayMap(rawSentData) {
   if (Array.isArray(rawSentData)) {
     const obj = {};
     for (const sym of rawSentData) {
-      if (sym) obj[String(sym)] = 5.0;
+      if (sym) obj[String(sym)] = 0.0;
     }
     return obj;
   }
@@ -1102,12 +1113,12 @@ async function buildTelegramMessages(stocks, prevStateMap = {}, sentTodayMap = {
     nextStateMap[s.symbol] = { vol: analysis.vol, ltp: analysis.ltp };
 
     const pct = parseCleanNumber(s.perChange);
+    const hasPrevAlert = Object.prototype.hasOwnProperty.call(sentTodayMap, s.symbol);
     const prevAlertedPct = Number(sentTodayMap[s.symbol] || 0);
-    const wasSentToday = prevAlertedPct > 0;
 
     // On scheduled cron runs, avoid repeating same-day alerts unless gain increases by >= +0.50%.
     // On manual /send-now?force=1 test runs, allow re-sending so Telegram always receives the test output.
-    if (!isManualForce && wasSentToday && pct < prevAlertedPct + PCT_STEP_UP_FOR_REPEAT) {
+    if (!isManualForce && hasPrevAlert && pct < prevAlertedPct + PCT_STEP_UP_FOR_REPEAT) {
       continue;
     }
 
@@ -1120,10 +1131,10 @@ async function buildTelegramMessages(stocks, prevStateMap = {}, sentTodayMap = {
       goodNews = await fetchVerifiedGoodNews(s.symbol, s.companyName, preMatchedNewsMap, budget);
     }
 
-    // If no news headline is indexed yet on manual ?force=1 or high-vol breakout, include high-vol gainers so Telegram gets hit
+    // If no news headline is indexed yet on manual ?force=1 or high-vol pullback, include high-vol stocks so Telegram gets hit
     if (!goodNews && (isManualForce || analysis.isHighVol)) {
       goodNews = {
-        title: "NSE Gainer (+5% to +20% Breakout — Check NSE Filings)",
+        title: `NSE Pullback from Top (${analysis.belowHighPct.toFixed(2)}% Below Today High — Check NSE Filings)`,
         link: `https://www.nseindia.com/get-quotes/equity?symbol=${encodeURIComponent(s.symbol)}`,
         isFallback: true
       };
@@ -1135,7 +1146,7 @@ async function buildTelegramMessages(stocks, prevStateMap = {}, sentTodayMap = {
       stock: s,
       analysis,
       newsObj: goodNews,
-      isStepUpRepeat: wasSentToday && !isManualForce
+      isStepUpRepeat: hasPrevAlert && !isManualForce
     });
     alertedSymbols.push(s.symbol);
     updatedSentTodayMap[s.symbol] = Math.max(prevAlertedPct, Number(pct.toFixed(2)));
@@ -1143,8 +1154,8 @@ async function buildTelegramMessages(stocks, prevStateMap = {}, sentTodayMap = {
     if (qualified.length >= maxLimit) break;
   }
 
-  const mainHeader = `🟢 <b>ALL NSE ₹50+ (+5% to +20%) NSE FILINGS & NEWS [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
-  const contHeader = `🟢 <b>ALL NSE ₹50+ (+5% to +20%) NSE FILINGS & NEWS (Cont.)</b> • ${timeIst} IST\n\n`;
+  const mainHeader = `📉 <b>ALL NSE ₹50+ (0% to +3% | -5%+ Drop from Top) [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
+  const contHeader = `📉 <b>ALL NSE ₹50+ (0% to +3% | -5%+ Drop from Top) (Cont.)</b> • ${timeIst} IST\n\n`;
 
   const MAX_TG_CHARS = 3950;
   const messages = [];
@@ -1164,7 +1175,7 @@ async function buildTelegramMessages(stocks, prevStateMap = {}, sentTodayMap = {
       appendBlock(formatStockLine(stock, idx + 1, analysis, newsObj, isStepUpRepeat));
     });
   } else {
-    appendBlock(`⚪ No new ₹50+ NSE EQ gainers (+5% to +20%) right now.`);
+    appendBlock(`⚪ No new ₹50+ NSE EQ stocks (0% to +3% gain, >= -5% drop from today top) right now.`);
   }
 
   if (currentMsg.trim().length > 0) {
@@ -1243,13 +1254,13 @@ export default {
           if (forceAll) {
             telegram = await sendTelegramMessages(
               env,
-              [`⚪ <b>Test Scan OK</b> • No ₹50+ NSE EQ gainers (+5% to +20%) found in this batch.`],
+              [`⚪ <b>Test Scan OK</b> • No ₹50+ NSE EQ stocks (0% to +3% gain, >= -5% drop from today top) found in this batch.`],
               tailBudget
             );
           }
           return Response.json({
             status: "empty",
-            mode: "all-nse-inr50plus-pos5to20-nse-filings-news",
+            mode: "all-nse-inr50plus-0to3-drop5plus-from-top",
             source,
             nseUniverseScanned: universeCount,
             liveQuotesScanned: liveScannedCount,
@@ -1257,7 +1268,7 @@ export default {
             subrequestsUsed: scanBudget.used + tailBudget.used,
             telegramSent: telegram.length > 0,
             telegram,
-            message: "No clean ₹50+ NSE EQ gainers (+5% to +20%) in this batch"
+            message: "No clean ₹50+ NSE EQ stocks (0% to +3% gain, >= -5% drop from today top) in this batch"
           });
         }
 
@@ -1289,13 +1300,13 @@ export default {
 
         return Response.json({
           status: "ok",
-          version: "v46-all-nse-inr50plus-pos5to20-nse-filings-force-tg",
-          mode: "ALL NSE ₹50+ (+5% to +20% ONLY, NSE FILINGS + NEWS + HIGH-VOL)",
+          version: "v47-all-nse-inr50plus-0to3-drop5plus-from-top",
+          mode: "ALL NSE ₹50+ (0% to +3% GAIN | >= -5% DROP FROM TODAY TOP)",
           source,
           nseUniverseScanned: universeCount,
           liveQuotesScanned: liveScannedCount,
           nseAnnouncementsMatched,
-          candidatesInRange: stocks.map((s) => `${s.symbol}(+${s.perChange.toFixed(2)}%, ₹${s.ltp.toFixed(1)})`),
+          candidatesInRange: stocks.map((s) => `${s.symbol}(+${s.perChange.toFixed(2)}%, TopDrop:${getBelowHighPct(s).toFixed(2)}%, ₹${s.ltp.toFixed(1)})`),
           matchedCount,
           newlyOrStepUpAlerted: alertedSymbols,
           kvBound: Boolean(env.MARKET_KV),
@@ -1311,8 +1322,8 @@ export default {
 
     return Response.json({
       status: "ok",
-      version: "v46-all-nse-inr50plus-pos5to20-nse-filings-force-tg",
-      mode: "ALL NSE ₹50+ (+5% to +20% ONLY, NSE FILINGS + NEWS + HIGH-VOL)",
+      version: "v47-all-nse-inr50plus-0to3-drop5plus-from-top",
+      mode: "ALL NSE ₹50+ (0% to +3% GAIN | >= -5% DROP FROM TODAY TOP)",
       defaultIndex: DEFAULT_INDEX,
       kvBound: Boolean(env.MARKET_KV),
       usage: "/send-now or /send-now?force=1"
