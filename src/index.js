@@ -4,6 +4,8 @@ const HIGH_VOL_THRESHOLD = 500000;
 const NEWS_CACHE_TTL_SECONDS = 300;
 const EQUITY_LIST_TTL_SECONDS = 86400;
 const MAX_NEWS_LOOKUPS_PER_RUN = 6;
+const MAX_NEWS_AGE_HOURS = 36;
+const RUN_LOCK_SECONDS = 45;
 
 const BLOCKED_SERIES = new Set([
   "BE", "BL", "BT", "BZ", "GC", "IL", "IQ", "IT",
@@ -29,6 +31,19 @@ const GOOD_NEWS_REGEX = /\b(order|orders|contract|contracts|bagged|bags|wins|won
 
 // Reject generic price-chasing, routine compliance filings, or negative headlines
 const NOISE_OR_BAD_NEWS_REGEX = /\b(shares rise|shares jump|shares surge|shares gain|shares rally|shares soar|stock rises|stock jumps|stock surges|hits upper circuit|hit upper circuit|hits \d+%|why .* jumped|why .* rose|trading window|submits|submission|certificate|compliance|closure of trading|loss|losses|slump|slumps|plunge|plunges|falls|drop|drops|decline|penalty|fine|raid|fraud|default|downgrade|resigns|resignation)\b/i;
+
+function isFreshNews(pubDateInput, maxAgeHours = MAX_NEWS_AGE_HOURS) {
+  if (!pubDateInput) return true;
+  let ts = 0;
+  if (typeof pubDateInput === "number") {
+    ts = pubDateInput < 1e12 ? pubDateInput * 1000 : pubDateInput;
+  } else {
+    ts = Date.parse(String(pubDateInput).trim());
+  }
+  if (!Number.isFinite(ts) || ts <= 0) return true;
+  const ageMs = Date.now() - ts;
+  return ageMs >= -3600 * 1000 && ageMs <= maxAgeHours * 3600 * 1000;
+}
 
 function isFundamentalGoodNews(title, symbol = "") {
   const text = String(title || "").trim();
@@ -163,6 +178,15 @@ async function setEdgeCache(key, data, ttlSeconds) {
   } catch (_) {}
 }
 
+async function acquireRunLock(lockName = "global_scan_lock", ttlSeconds = RUN_LOCK_SECONDS) {
+  const existing = await getEdgeCache(lockName);
+  if (existing && existing.locked) {
+    return false;
+  }
+  await setEdgeCache(lockName, { locked: true, at: Date.now() }, ttlSeconds);
+  return true;
+}
+
 async function getCachedJson(env, key, budget) {
   const edgeVal = await getEdgeCache(key);
   if (edgeVal !== null) return edgeVal;
@@ -237,7 +261,7 @@ async function getAllNseEquities(env, budget) {
 }
 
 async function scanGlobalRssForGoodNews(allEquities, env, budget) {
-  const cacheKey = "global_rss_good_news_v3";
+  const cacheKey = "global_rss_good_news_v4";
   const cached = await getCachedJson(env, cacheKey, budget);
   if (cached && Array.isArray(cached.hits)) {
     return cached.hits;
@@ -278,10 +302,12 @@ async function scanGlobalRssForGoodNews(allEquities, env, budget) {
         const block = match[1];
         const titleMatch = block.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
         const linkMatch = block.match(/<link>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/link>/i);
+        const pubDateMatch = block.match(/<pubDate>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/pubDate>/i);
         if (titleMatch && linkMatch) {
           const title = decodeXmlEntities(titleMatch[1]).replace(/\s+-\s+[^-]+$/, "").trim();
           const link = decodeXmlEntities(linkMatch[1]).trim();
-          if (title && link.startsWith("http") && isFundamentalGoodNews(title)) {
+          const pubDate = pubDateMatch ? decodeXmlEntities(pubDateMatch[1]).trim() : "";
+          if (title && link.startsWith("http") && isFreshNews(pubDate) && isFundamentalGoodNews(title)) {
             items.push({ title, link });
           }
         }
@@ -295,7 +321,6 @@ async function scanGlobalRssForGoodNews(allEquities, env, budget) {
   for (const r of feedResults) {
     if (r.status !== "fulfilled") continue;
     for (const article of r.value) {
-      // Match explicit (NSE:SYMBOL) tags only (avoids false positives on generic words like IPO, CEO, OIL, SUN)
       const nseTagMatch = article.title.match(/\(NSE:\s*([A-Z0-9&-]+)\)/i);
       if (nseTagMatch) {
         const sym = nseTagMatch[1].toUpperCase();
@@ -305,7 +330,6 @@ async function scanGlobalRssForGoodNews(allEquities, env, budget) {
         }
       }
 
-      // Match full cleaned company names with strict word boundaries
       for (const entry of nameEntries) {
         if (matchedMap.has(entry.symbol)) continue;
         if (entry.regex.test(article.title) && isFundamentalGoodNews(article.title, entry.symbol)) {
@@ -470,7 +494,7 @@ async function fetchVerifiedGoodNews(symbol, companyName, preMatchedNewsMap, bud
     return preMatchedNewsMap.get(symbol);
   }
 
-  const cacheKey = `good_news_v3_5m_${symbol}`;
+  const cacheKey = `good_news_v4_5m_${symbol}`;
   const cached = await getEdgeCache(cacheKey);
   if (cached !== null) {
     return cached && cached.title && cached.link ? cached : null;
@@ -500,7 +524,8 @@ async function fetchVerifiedGoodNews(symbol, companyName, preMatchedNewsMap, bud
       for (const item of newsList) {
         const title = String(item?.title || "").trim();
         const link = String(item?.link || "").trim();
-        if (title && link && isFundamentalGoodNews(title, symbol)) {
+        const pubTime = item?.providerPublishTime || 0;
+        if (title && link && isFreshNews(pubTime) && isFundamentalGoodNews(title, symbol)) {
           const shortTitle = title.length > 42 ? `${title.slice(0, 39)}...` : title;
           const newsObj = { title: shortTitle, link };
           await setEdgeCache(cacheKey, newsObj, NEWS_CACHE_TTL_SECONDS);
@@ -519,6 +544,7 @@ async function fetchVerifiedGoodNews(symbol, companyName, preMatchedNewsMap, bud
       bingUrl.searchParams.set("q", `${queryTerm} (order OR dividend OR profit OR contract OR acquisition OR approval)`);
       bingUrl.searchParams.set("format", "rss");
       bingUrl.searchParams.set("cc", "IN");
+      bingUrl.searchParams.set("qft", 'interval="7"');
 
       const res = await fetch(bingUrl.toString(), {
         headers: {
@@ -535,8 +561,10 @@ async function fetchVerifiedGoodNews(symbol, companyName, preMatchedNewsMap, bud
           const block = itemMatch[1];
           const titleMatch = block.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
           const linkMatch = block.match(/<link>([\s\S]*?)<\/link>/i);
+          const pubDateMatch = block.match(/<pubDate>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/pubDate>/i);
           if (titleMatch && linkMatch) {
             const cleanTitle = decodeXmlEntities(titleMatch[1]).replace(/\s+-\s+[^-]+$/, "").trim();
+            const pubDate = pubDateMatch ? decodeXmlEntities(pubDateMatch[1]).trim() : "";
             let cleanLink = decodeXmlEntities(linkMatch[1]).trim();
             try {
               const parsedBing = new URL(cleanLink);
@@ -548,7 +576,7 @@ async function fetchVerifiedGoodNews(symbol, companyName, preMatchedNewsMap, bud
               new RegExp(`\\b${symbol}\\b`, "i").test(cleanTitle) ||
               (cleanName && cleanName.length >= 4 && new RegExp(`\\b${cleanName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(cleanTitle));
 
-            if (cleanTitle && cleanLink.startsWith("http") && matchesNameOrSym && isFundamentalGoodNews(cleanTitle, symbol)) {
+            if (cleanTitle && cleanLink.startsWith("http") && isFreshNews(pubDate) && matchesNameOrSym && isFundamentalGoodNews(cleanTitle, symbol)) {
               const shortTitle = cleanTitle.length > 42 ? `${cleanTitle.slice(0, 39)}...` : cleanTitle;
               const newsObj = { title: shortTitle, link: cleanLink };
               await setEdgeCache(cacheKey, newsObj, NEWS_CACHE_TTL_SECONDS);
@@ -823,11 +851,22 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/send-now") {
+      const forceAll = url.searchParams.get("force") === "1";
+
+      if (!forceAll) {
+        const locked = await acquireRunLock("global_scan_lock", RUN_LOCK_SECONDS);
+        if (!locked) {
+          return Response.json({
+            status: "skipped",
+            reason: "Another scan is currently running or just ran within 45s. Use ?force=1 to bypass."
+          });
+        }
+      }
+
       const budget = { used: 0, max: 45 };
       try {
         const indexName = url.searchParams.get("index") || DEFAULT_INDEX;
         const limit = Math.min(Number(url.searchParams.get("limit") || DEFAULT_LIMIT), 50);
-        const forceAll = url.searchParams.get("force") === "1";
 
         const { source, universeCount, stocks, preMatchedNewsMap } = await fetchTopGainers(env, indexName, budget);
 
@@ -883,13 +922,14 @@ export default {
 
         return Response.json({
           status: "ok",
-          version: "v32-good-news-only-max5pct",
+          version: "v33-fresh-news-lock-max5pct",
           mode: "GOOD NEWS STOCKS ONLY (+0.5% to +5.0% MAX)",
           maxGainPct: 5.0,
           source,
           nseUniverseScanned: universeCount,
           matchedCount,
           newlyAlerted: newlySentSymbols,
+          kvBound: Boolean(env.MARKET_KV),
           subrequestsUsed: budget.used,
           parts: messages.length,
           telegramSent: matchedCount > 0,
@@ -902,9 +942,10 @@ export default {
 
     return Response.json({
       status: "ok",
-      version: "v32-good-news-only-max5pct",
+      version: "v33-fresh-news-lock-max5pct",
       mode: "GOOD NEWS STOCKS ONLY (+0.5% TO +5.0% MAX)",
       defaultIndex: DEFAULT_INDEX,
+      kvBound: Boolean(env.MARKET_KV),
       usage: "/send-now (or /send-now?force=1 to re-send today's already alerted stocks)"
     });
   },
@@ -914,6 +955,9 @@ export default {
 
     ctx.waitUntil(
       (async () => {
+        const locked = await acquireRunLock("global_scan_lock", RUN_LOCK_SECONDS);
+        if (!locked) return;
+
         const budget = { used: 0, max: 45 };
         try {
           const { source, stocks, preMatchedNewsMap } = await fetchTopGainers(env, DEFAULT_INDEX, budget);
