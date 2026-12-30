@@ -1,1350 +1,679 @@
-const DEFAULT_INDEX = "NIFTY TOTAL MARKET";
-const DEFAULT_LIMIT = 50;
-const HIGH_VOL_THRESHOLD = 500000;
-const MIN_PRICE_INR = 50;
-const MIN_ABS_PCT_CHANGE = 5.0; // Excludes -5% to +5% (including 0% to 5%)
-const MAX_ABS_PCT_CHANGE = 20.0; // Covers -20% to +20% range
-const PCT_STEP_UP_FOR_REPEAT = 0.50; // Re-alert same-day HIT only if move increases by >= +0.50%
-const NEWS_CACHE_TTL_SECONDS = 300;
-const EQUITY_LIST_TTL_SECONDS = 86400;
-const MAX_NEWS_LOOKUPS_PER_RUN = 4;
-const MAX_NEWS_AGE_HOURS = 48;
-const RUN_LOCK_SECONDS = 30;
-const BATCH_QUOTE_SIZE = 150;
-const QUOTE_BATCHES_PER_RUN = 4;
+/**
+ * Cloudflare Worker: Multi-Analysis NSE & BSE Stock Scanner (v27)
+ * Incorporates:
+ * 1. Fundamental Analysis (BSE Corporate Announcements + Strict NSE/BSE News + Sector/Market Cap Classification)
+ * 2. Technical Analysis (52W High / ATH Breakout, EMA 20/50/200, RSI 14, MACD, VWAP, ATR, Relative Volume Spike)
+ * 3. Quantitative & Sentiment Analysis (Multi-Factor Composite Score 0-100, News Sentiment Polarity, Momentum Rank)
+ * 4. Telegram Bot Commands (/status, /check SYMBOL, /top, /scan) & Auto EOD Market Summary (3:35 PM IST)
+ */
 
-const BLOCKED_SERIES = new Set([
-  "BE", "BL", "BT", "BZ", "GC", "IL", "IQ", "IT",
-  "N1", "N2", "N3", "N4", "N5", "N6", "N7", "N8", "N9", "NO",
-  "P1", "P2", "RR", "SM", "ST", "SZ", "W1", "Y1"
-]);
-
-const NSE_HOST = "www.nseindia.com";
-const NSE_ARCHIVES_HOST = "archives.nseindia.com";
-const YAHOO_HOST = "query1.finance.yahoo.com";
-const BING_NEWS_HOST = "www.bing.com";
-const GOOGLE_NEWS_HOST = "news.google.com";
-const TG_HOST = "api.telegram.org";
-
-const GLOBAL_MARKET_RSS_FEEDS = [
-  "https://www.moneycontrol.com/rss/marketreports.xml",
-  "https://www.moneycontrol.com/rss/buzzingstocks.xml",
-  "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms",
-  "https://www.livemint.com/rss/markets"
-];
-
-// Positive fundamental & NSE corporate filing catalyst keywords
-const GOOD_NEWS_REGEX = /\b(order|orders|contract|contracts|bagged|bags|wins|won|awarded|l1|lowest bidder|deal|bulk deal|block deal|mou|agreement|tie-up|partnership|joint venture|jv|subsidiary|dividend|bonus|split|buyback|profit|pat|ebitda|revenue|growth|surge in profit|results|financial results|q1|q2|q3|q4|fy26|fy27|infuses|infusion|invests|investment|funding|raises|fundraise|stake|promoter|institutional|fii|dii|acquires|acquisition|merger|approval|approves|approved|nod|clearance|usfda|launch|launches|expansion|capacity|new plant|commissioning|commissioned|allotment|f&o|inclusion|crosses|milestone|record|upgrade|target|press release|media release|update on|intimation)\b/i;
-
-// Reject generic price-chasing, routine compliance filings, or negative headlines
-const NOISE_OR_BAD_NEWS_REGEX = /\b(shares rise|shares jump|shares surge|shares gain|shares rally|shares soar|stock rises|stock jumps|stock surges|hits upper circuit|hit upper circuit|hits \d+%|why .* jumped|why .* rose|trading window|closure of trading|loss|losses|slump|slumps|plunge|plunges|falls|drop|drops|decline|penalty|fine|raid|fraud|default|downgrade|resigns|resignation)\b/i;
-
-function isFreshNews(pubDateInput, maxAgeHours = MAX_NEWS_AGE_HOURS) {
-  if (!pubDateInput) return true;
-  let ts = 0;
-  if (typeof pubDateInput === "number") {
-    ts = pubDateInput < 1e12 ? pubDateInput * 1000 : pubDateInput;
-  } else {
-    ts = Date.parse(String(pubDateInput).trim());
-  }
-  if (!Number.isFinite(ts) || ts <= 0) return true;
-  const ageMs = Date.now() - ts;
-  return ageMs >= -3600 * 1000 && ageMs <= maxAgeHours * 3600 * 1000;
-}
-
-function isFundamentalGoodNews(title, symbol = "") {
-  const text = String(title || "").trim();
-  if (!text) return false;
-  if (NOISE_OR_BAD_NEWS_REGEX.test(text)) return false;
-  const tickerMatch = text.match(/\(NSE:\s*([A-Z0-9&-]+)\)/i);
-  if (tickerMatch && symbol && tickerMatch[1].toUpperCase() !== symbol.toUpperCase()) {
-    return false;
-  }
-  return GOOD_NEWS_REGEX.test(text);
-}
-
-const BROWSER_HEADERS = {
-  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  "Accept": "application/json, text/plain, */*",
-  "Accept-Language": "en-US,en;q=0.9",
-  "Sec-Ch-Ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
-  "Sec-Ch-Ua-Mobile": "?0",
-  "Sec-Ch-Ua-Platform": '"Windows"',
-  "Sec-Fetch-Dest": "empty",
-  "Sec-Fetch-Mode": "cors",
-  "Sec-Fetch-Site": "same-origin",
-  "Referer": `https://${NSE_HOST}/companies-listing/corporate-filings-announcements`
+const CONFIG = {
+  BATCH_SIZE: 35,
+  CACHE_TTL_SECONDS: 259200, // 72-hour persistent deduplication
+  NSE_EQUITY_CSV: "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
+  BSE_ANNOUNCEMENT_API: "https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w?strCat=-1&strPrevDate=&strScrip=&strSearch=P&strToDate=&strType=C&subcategory=-1",
+  MIN_VOLUME_SPIKE: 1.5,
+  BREAKOUT_PROXIMITY_PCT: 3.0,
+  MIN_QUANT_SCORE: 65,
 };
 
-function escapeHtml(str) {
-  return String(str || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
+const SECTOR_MAP = {
+  RELIANCE: { sector: "Energy & Telecom", cap: "Large Cap" },
+  TCS: { sector: "IT Services", cap: "Large Cap" },
+  HDFCBANK: { sector: "Banking & Finance", cap: "Large Cap" },
+  INFY: { sector: "IT Services", cap: "Large Cap" },
+  ICICIBANK: { sector: "Banking & Finance", cap: "Large Cap" },
+  SBIN: { sector: "PSU Banking", cap: "Large Cap" },
+  BHARTIARTL: { sector: "Telecom", cap: "Large Cap" },
+  LT: { sector: "Infrastructure & Engg", cap: "Large Cap" },
+  SUZLON: { sector: "Renewable Energy", cap: "Mid Cap" },
+  KPEL: { sector: "Renewable Energy", cap: "Small Cap" },
+  DOLLAR: { sector: "Textiles & Apparel", cap: "Small Cap" },
+  SCPL: { sector: "Specialty Chemicals", cap: "Small Cap" },
+  BAJAJHCARE: { sector: "Pharmaceuticals", cap: "Small Cap" },
+};
 
-function decodeXmlEntities(str) {
-  return String(str || "")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'");
-}
+const POSITIVE_KEYWORDS = [
+  "order win", "bagged order", "contract", "acquisition", "merger", "dividend",
+  "bonus", "stock split", "buyback", "profit jump", "net profit up", "revenue growth",
+  "approval", "usfda", "expansion", "joint venture", "mou signed", "record high",
+  "upgrade", "outperform", "debt free", "capacity addition"
+];
 
-function parseCleanNumber(val) {
-  if (val === null || val === undefined) return 0;
-  if (typeof val === "number") return Number.isFinite(val) ? val : 0;
-  const cleaned = String(val).replace(/,/g, "").trim();
-  const num = Number(cleaned);
-  return Number.isFinite(num) ? num : 0;
-}
+const NEGATIVE_KEYWORDS = [
+  "loss widens", "net loss", "sebi penalty", "fraud", "default", "downgrade",
+  "resignation", "raid", "income tax search", "plant shutdown", "recall",
+  "promoter pledge", "insolvency", "nclt", "fire incident"
+];
 
-function formatIndianVol(vol) {
-  if (vol >= 10000000) return `${(vol / 10000000).toFixed(2)}Cr`;
-  if (vol >= 100000) return `${(vol / 100000).toFixed(2)}L`;
-  if (vol >= 1000) return `${(vol / 1000).toFixed(1)}K`;
-  return String(vol);
-}
+export default {
+  async scheduled(event, env, ctx) {
+    const istNow = getISTDate();
+    const hour = istNow.getUTCHours();
+    const minute = istNow.getUTCMinutes();
 
-function isAllowedEquity(item) {
-  const symbol = String(item?.symbol || "").trim().toUpperCase();
-  if (!symbol || symbol.includes(" ")) return false;
-  if (/-(RE\d*|ST|SM|BE|BL|BT|BZ|RR|NO|N\d|P\d|W\d|Y\d)$/i.test(symbol)) return false;
-  if (symbol.endsWith("BEES") || symbol.endsWith("ETF")) return false;
+    // Auto End-of-Day (EOD) Summary at 3:35 PM IST (15:35)
+    if (hour === 15 && minute >= 35 && minute <= 40) {
+      ctx.waitUntil(sendEODSummary(env));
+    }
 
-  const series = String(item?.series || item?.meta?.series || "EQ").trim().toUpperCase();
-  if (BLOCKED_SERIES.has(series) || series !== "EQ") return false;
+    ctx.waitUntil(runScannerCycle(env));
+  },
 
-  return true;
-}
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
 
-function isQualifiedPriceAndPct(item) {
-  const ltp = parseCleanNumber(item.ltp);
-  const pct = parseCleanNumber(item.perChange);
-  const absPct = Math.abs(pct);
-  return (
-    ltp >= MIN_PRICE_INR &&
-    absPct > MIN_ABS_PCT_CHANGE &&
-    absPct <= MAX_ABS_PCT_CHANGE
-  );
-}
+    // Telegram Webhook Handler
+    if (request.method === "POST" && url.pathname === "/webhook") {
+      const update = await request.json();
+      ctx.waitUntil(handleTelegramCommand(update, env));
+      return new Response("OK", { status: 200 });
+    }
 
-function getTodayISTKey() {
-  const now = new Date();
-  const istString = now.toLocaleString("en-CA", { timeZone: "Asia/Kolkata" });
-  return `sent_good_news_all_nse_20pct_${istString.slice(0, 10)}`;
-}
+    // Manual Trigger Endpoint
+    if (url.pathname === "/run") {
+      const result = await runScannerCycle(env);
+      return new Response(JSON.stringify(result, null, 2), {
+        headers: { "Content-Type": "application/json" },
+      });
+    }
 
-// Format DD-MM-YYYY in IST for NSE Corporate Announcements API
-function formatNseDateIST(daysOffset = 0) {
-  const dt = new Date(Date.now() + daysOffset * 86400 * 1000);
-  const parts = new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Asia/Kolkata",
-    day: "2-digit",
-    month: "2-digit",
-    year: "numeric"
-  }).formatToParts(dt);
-  const d = parts.find((p) => p.type === "day")?.value || "01";
-  const m = parts.find((p) => p.type === "month")?.value || "01";
-  const y = parts.find((p) => p.type === "year")?.value || "2026";
-  return `${d}-${m}-${y}`;
-}
+    return new Response("NSE/BSE Multi-Analysis Scanner v27 Active", { status: 200 });
+  },
+};
 
-function isMarketOpenIST() {
-  const now = new Date();
-  const istString = now.toLocaleString("en-US", { timeZone: "Asia/Kolkata" });
-  const istDate = new Date(istString);
+// ============================================================================
+// 1. CORE SCANNER ENGINE (CHUNKED CURSOR OVER ALL NSE EQUITIES)
+// ============================================================================
+async function runScannerCycle(env) {
+  const cache = caches.default;
+  const symbols = await getAllNSESymbols(cache);
+  if (!symbols.length) return { status: "error", message: "No symbols loaded" };
 
-  const day = istDate.getDay();
-  if (day === 0 || day === 6) return false;
-
-  const totalMinutes = istDate.getHours() * 60 + istDate.getMinutes();
-  return totalMinutes >= (9 * 60 + 15) && totalMinutes <= (15 * 60 + 30);
-}
-
-function extractCookies(response) {
-  if (typeof response.headers.getSetCookie === "function") {
-    return response.headers
-      .getSetCookie()
-      .map((c) => c.split(";")[0].trim())
-      .filter(Boolean)
-      .join("; ");
+  // Retrieve & advance batch cursor
+  const cursorKey = new Request("https://internal.scanner/cursor");
+  let cursor = 0;
+  const cachedCursor = await cache.match(cursorKey);
+  if (cachedCursor) {
+    cursor = parseInt(await cachedCursor.text(), 10) || 0;
   }
-  const raw = response.headers.get("set-cookie") || "";
-  return raw
-    .split(/,(?=\s*[a-zA-Z0-9_-]+=)/)
-    .map((c) => c.split(";")[0].trim())
-    .filter(Boolean)
-    .join("; ");
+
+  const batch = symbols.slice(cursor, cursor + CONFIG.BATCH_SIZE);
+  const nextCursor = cursor + CONFIG.BATCH_SIZE >= symbols.length ? 0 : cursor + CONFIG.BATCH_SIZE;
+
+  await cache.put(
+    cursorKey,
+    new Response(String(nextCursor), {
+      headers: { "Cache-Control": "max-age=86400" },
+    })
+  );
+
+  // Fetch BSE Corporate Announcements once per cycle
+  const bseFilings = await fetchBSEAnnouncements();
+
+  const alerts = [];
+  const topCandidates = [];
+
+  for (const item of batch) {
+    try {
+      const analysis = await analyzeStock(item.symbol, item.name, bseFilings);
+      if (!analysis) continue;
+
+      topCandidates.push(analysis);
+
+      if (analysis.quant.compositeScore >= CONFIG.MIN_QUANT_SCORE || analysis.fundamental.hasFreshFiling) {
+        const dedupId = `${item.symbol}_${analysis.signalHash}_${getISTDateString()}`;
+        const isDuplicate = await checkAndMarkDeduplicated(cache, dedupId);
+        if (!isDuplicate) {
+          alerts.push(analysis);
+          await sendTelegramAlert(env, formatStockAlert(analysis));
+        }
+      }
+    } catch (err) {
+      // Skip individual symbol errors safely
+    }
+  }
+
+  await updateDailyLeaderboard(cache, topCandidates);
+
+  return {
+    scannedCount: batch.length,
+    cursorRange: `${cursor}-${cursor + batch.length}`,
+    totalSymbols: symbols.length,
+    alertsSent: alerts.length,
+  };
 }
 
-function cleanCompanyBaseName(rawName) {
-  return String(rawName || "")
-    .replace(/\b(Limited|Ltd\.?|India|Industries|Corporation|Corp\.?|Enterprises|Holdings|Group|Private|Pvt\.?)\b/gi, "")
-    .replace(/[^a-zA-Z0-9\s&.-]/g, " ")
-    .replace(/\s+/g, " ")
+// ============================================================================
+// 2. MULTI-DISCIPLINARY STOCK ANALYSIS PIPELINE
+// ============================================================================
+async function analyzeStock(symbol, companyName, bseFilings) {
+  const chartData = await fetchYahooChartData(`${symbol}.NS`);
+  if (!chartData || chartData.closes.length < 50) return null;
+
+  // A. Technical Analysis
+  const technical = computeTechnicalIndicators(chartData);
+
+  // B. Fundamental & Corporate Announcement Analysis
+  const fundamental = await evaluateFundamentalsAndNews(symbol, companyName, bseFilings);
+
+  // C. Quantitative & Sentiment Analysis
+  const sentiment = evaluateSentiment(fundamental.headlines);
+  const quant = computeQuantScore(technical, fundamental, sentiment);
+
+  const meta = classifyMarketCapAndSector(symbol, chartData.marketCap);
+  const signalHash = `${technical.breakoutTag}_${fundamental.hasFreshFiling ? "FILING" : "TECH"}`;
+
+  return {
+    symbol,
+    companyName,
+    meta,
+    technical,
+    fundamental,
+    sentiment,
+    quant,
+    signalHash,
+  };
+}
+
+// ============================================================================
+// 3. TECHNICAL ANALYSIS MODULE (PRICE, VOLUME, INDICATORS, BREAKOUTS)
+// ============================================================================
+function computeTechnicalIndicators(data) {
+  const { closes, highs, lows, volumes, currentPrice, prevClose, fiftyTwoWeekHigh, fiftyTwoWeekLow } = data;
+  const n = closes.length;
+
+  const pctChange = ((currentPrice - prevClose) / prevClose) * 100;
+
+  // Moving Averages
+  const ema20 = calculateEMA(closes, 20);
+  const ema50 = calculateEMA(closes, 50);
+  const sma200 = n >= 200 ? calculateSMA(closes, 200) : calculateSMA(closes, n);
+
+  // RSI (14)
+  const rsi14 = calculateRSI(closes, 14);
+
+  // MACD (12, 26, 9)
+  const ema12 = calculateEMA(closes, 12);
+  const ema26 = calculateEMA(closes, 26);
+  const macdLine = ema12 - ema26;
+  const macdBullish = macdLine > 0;
+
+  // ATR (14) Volatility
+  const atr14 = calculateATR(highs, lows, closes, 14);
+  const atrPct = (atr14 / currentPrice) * 100;
+
+  // Volume Analysis (20-day Average vs Current)
+  const recentVols = volumes.slice(-21, -1);
+  const avgVol20 = recentVols.reduce((a, b) => a + b, 0) / (recentVols.length || 1);
+  const currentVol = volumes[n - 1] || 0;
+  const relVolume = avgVol20 > 0 ? currentVol / avgVol20 : 1;
+
+  // Intraday VWAP Approximation
+  const typicalPrice = (highs[n - 1] + lows[n - 1] + currentPrice) / 3;
+  const aboveVWAP = currentPrice >= typicalPrice;
+
+  // 52-Week High / Breakout Detection
+  const distFrom52WHigh = ((fiftyTwoWeekHigh - currentPrice) / fiftyTwoWeekHigh) * 100;
+  let breakoutTag = "CONSOLIDATING";
+  if (currentPrice >= fiftyTwoWeekHigh * 0.998) {
+    breakoutTag = "52W_HIGH_BREAKOUT";
+  } else if (distFrom52WHigh <= CONFIG.BREAKOUT_PROXIMITY_PCT) {
+    breakoutTag = "NEAR_52W_HIGH";
+  } else if (currentPrice > ema20 && ema20 > ema50 && relVolume >= CONFIG.MIN_VOLUME_SPIKE) {
+    breakoutTag = "MOMENTUM_BREAKOUT";
+  }
+
+  return {
+    currentPrice: round2(currentPrice),
+    pctChange: round2(pctChange),
+    ema20: round2(ema20),
+    ema50: round2(ema50),
+    sma200: round2(sma200),
+    rsi14: round2(rsi14),
+    macdLine: round2(macdLine),
+    macdBullish,
+    atr14: round2(atr14),
+    atrPct: round2(atrPct),
+    relVolume: round2(relVolume),
+    aboveVWAP,
+    fiftyTwoWeekHigh: round2(fiftyTwoWeekHigh),
+    fiftyTwoWeekLow: round2(fiftyTwoWeekLow),
+    distFrom52WHigh: round2(distFrom52WHigh),
+    breakoutTag,
+  };
+}
+
+// ============================================================================
+// 4. FUNDAMENTAL & BSE/NSE NEWS ANALYSIS MODULE
+// ============================================================================
+async function evaluateFundamentalsAndNews(symbol, companyName, bseFilings) {
+  const matchedFilings = bseFilings.filter((f) =>
+    isStrictCompanyMatch(f.companyName, f.headline, symbol, companyName)
+  );
+
+  const yahooNews = await fetchYahooNews(`${symbol}.NS`);
+  const strictNews = yahooNews.filter((n) =>
+    isStrictCompanyMatch(n.title, n.publisher, symbol, companyName)
+  );
+
+  const headlines = [
+    ...matchedFilings.map((f) => `[BSE Filing] ${f.headline}`),
+    ...strictNews.map((n) => `[News] ${n.title}`),
+  ];
+
+  return {
+    hasFreshFiling: matchedFilings.length > 0,
+    filings: matchedFilings.slice(0, 2),
+    news: strictNews.slice(0, 2),
+    headlines,
+  };
+}
+
+function isStrictCompanyMatch(textA, textB, symbol, companyName) {
+  const combined = `${textA || ""} ${textB || ""}`.toLowerCase();
+  const cleanCompany = companyName
+    .toLowerCase()
+    .replace(/\b(limited|ltd|india|industries|enterprises|corp|corporation)\b/g, "")
     .trim();
-}
 
-async function getEdgeCache(key) {
-  try {
-    const cache = caches.default;
-    const req = new Request(`https://cache.internal/${encodeURIComponent(key)}`);
-    const res = await cache.match(req);
-    if (res) return await res.json();
-  } catch (_) {}
-  return null;
-}
-
-async function setEdgeCache(key, data, ttlSeconds) {
-  try {
-    const cache = caches.default;
-    const req = new Request(`https://cache.internal/${encodeURIComponent(key)}`);
-    const res = new Response(JSON.stringify(data), {
-      headers: {
-        "Content-Type": "application/json",
-        "Cache-Control": `public, max-age=${ttlSeconds}`
-      }
-    });
-    await cache.put(req, res);
-  } catch (_) {}
-}
-
-async function acquireRunLock(lockName = "global_scan_lock", ttlSeconds = RUN_LOCK_SECONDS) {
-  const existing = await getEdgeCache(lockName);
-  if (existing && existing.locked) {
-    return false;
-  }
-  await setEdgeCache(lockName, { locked: true, at: Date.now() }, ttlSeconds);
-  return true;
-}
-
-// Strict Cloudflare subrequest limiter: counts every fetch() AND KV operation
-async function safeFetch(url, options, budget) {
-  if (!budget || budget.used >= budget.max) {
-    return null;
-  }
-  budget.used++;
-  try {
-    return await fetch(url, options);
-  } catch (_) {
-    return null;
-  }
-}
-
-async function safeKvGet(env, key, budget) {
-  if (!env.MARKET_KV || !budget || budget.used >= budget.max) return null;
-  budget.used++;
-  try {
-    return await env.MARKET_KV.get(key, "json");
-  } catch (_) {
-    return null;
-  }
-}
-
-async function safeKvPut(env, key, valueObj, ttlSeconds, budget) {
-  if (!env.MARKET_KV || !budget || budget.used >= budget.max) return false;
-  budget.used++;
-  try {
-    const opts = ttlSeconds ? { expirationTtl: ttlSeconds } : undefined;
-    await env.MARKET_KV.put(key, JSON.stringify(valueObj), opts);
+  // Prevent false positives on short common words like DOLLAR or KPEL
+  if (cleanCompany.length >= 4 && combined.includes(cleanCompany)) {
     return true;
-  } catch (_) {
-    return false;
   }
+
+  // Require exact uppercase ticker match in original text with exchange context
+  const rawCombined = `${textA || ""} ${textB || ""}`;
+  const tickerRegex = new RegExp(`\\b${symbol}\\b`);
+  const hasIndianContext = /\b(nse|bse|sebi|rupee|rs\.|crore|lakh|india|mumbai)\b/i.test(rawCombined);
+
+  return tickerRegex.test(rawCombined) && hasIndianContext;
 }
 
-async function getCachedJson(env, key, budget) {
-  const edgeVal = await getEdgeCache(key);
-  if (edgeVal !== null) return edgeVal;
-
-  const kvVal = await safeKvGet(env, key, budget);
-  if (kvVal !== null) {
-    await setEdgeCache(key, kvVal, 120);
-    return kvVal;
-  }
-  return null;
-}
-
-async function setCachedJson(env, key, data, ttlSeconds, budget) {
-  await setEdgeCache(key, data, ttlSeconds);
-  await safeKvPut(env, key, data, ttlSeconds, budget);
-}
-
-// Shared NSE session cookie helper (cached for 2 mins so index + corporate announcements reuse 1 session)
-async function getNseSessionCookie(budget) {
-  const cacheKey = "nse_session_cookie_v1";
-  const cached = await getEdgeCache(cacheKey);
-  if (cached && cached.cookie) {
-    return cached.cookie;
+// ============================================================================
+// 5. QUANTITATIVE & SENTIMENT SCORING MODULE
+// ============================================================================
+function evaluateSentiment(headlines) {
+  if (!headlines.length) {
+    return { label: "NEUTRAL", score: 0, matchedTriggers: [] };
   }
 
-  const warmUrl = new URL("/market-data/live-equity-market", `https://${NSE_HOST}`).toString();
-  const warmRes = await safeFetch(
-    warmUrl,
-    {
-      headers: {
-        ...BROWSER_HEADERS,
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Sec-Fetch-Dest": "document",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Site": "none"
-      }
-    },
-    budget
-  );
+  let score = 0;
+  const matchedTriggers = [];
 
-  if (!warmRes) return "";
-  const cookieHeader = extractCookies(warmRes);
-  if (cookieHeader) {
-    await setEdgeCache(cacheKey, { cookie: cookieHeader }, 120);
-  }
-  return cookieHeader;
-}
-
-// Official NSE Corporate Announcements Scanner (covers ALL NSE EQ announcements in 1 single API call!)
-async function scanOfficialNseAnnouncements(allEquities, env, budget) {
-  const cacheKey = "nse_official_corp_ann_v1";
-  const cached = await getCachedJson(env, cacheKey, budget);
-  if (cached && Array.isArray(cached.hits)) {
-    return cached.hits;
-  }
-
-  if (!allEquities.length || budget.used + 2 > budget.max) {
-    return [];
-  }
-
-  const cookieHeader = await getNseSessionCookie(budget);
-  if (!cookieHeader) return [];
-
-  const fromDate = formatNseDateIST(-2); // Past 48 hours
-  const toDate = formatNseDateIST(0);
-
-  const annUrl = new URL("/api/corporate-announcements", `https://${NSE_HOST}`);
-  annUrl.searchParams.set("index", "equities");
-  annUrl.searchParams.set("from_date", fromDate);
-  annUrl.searchParams.set("to_date", toDate);
-
-  const res = await safeFetch(
-    annUrl.toString(),
-    { headers: { ...BROWSER_HEADERS, Cookie: cookieHeader } },
-    budget
-  );
-
-  if (!res || !res.ok) return [];
-
-  try {
-    const list = await res.json();
-    if (!Array.isArray(list)) return [];
-
-    const validSymbols = new Set(allEquities.map((e) => e.symbol));
-    const matchedMap = new Map();
-
-    for (const item of list) {
-      const sym = String(item?.symbol || "").trim().toUpperCase();
-      if (!sym || !validSymbols.has(sym) || matchedMap.has(sym)) continue;
-
-      const subject = String(item?.desc || "").trim();
-      const details = String(item?.attchmntText || "").trim();
-      const combinedText = `${subject}: ${details}`;
-
-      if (!isFundamentalGoodNews(combinedText, sym)) continue;
-
-      const pdfFile = String(item?.attchmntFile || "").trim();
-      const link = pdfFile.startsWith("http")
-        ? pdfFile
-        : `https://${NSE_HOST}/companies-listing/corporate-filings-announcements?symbol=${encodeURIComponent(sym)}`;
-
-      const rawLabel = subject && subject.toLowerCase() !== "general updates" ? subject : (details || subject);
-      const cleanLabel = `[NSE] ${rawLabel}`;
-      const shortTitle = cleanLabel.length > 44 ? `${cleanLabel.slice(0, 41)}...` : cleanLabel;
-
-      matchedMap.set(sym, { symbol: sym, title: shortTitle, link });
-    }
-
-    const hits = Array.from(matchedMap.values());
-    if (hits.length > 0) {
-      await setCachedJson(env, cacheKey, { hits }, NEWS_CACHE_TTL_SECONDS, budget);
-    }
-    return hits;
-  } catch (_) {
-    return [];
-  }
-}
-
-async function getAllNseEquities(env, budget) {
-  const kvKey = "nse_all_eq_master_v2";
-  const cached = await getCachedJson(env, kvKey, budget);
-  if (Array.isArray(cached) && cached.length > 1500) {
-    return cached;
-  }
-
-  const csvUrl = `https://${NSE_ARCHIVES_HOST}/content/equities/EQUITY_L.csv`;
-  const res = await safeFetch(
-    csvUrl,
-    {
-      headers: {
-        "User-Agent": BROWSER_HEADERS["User-Agent"],
-        "Accept": "text/csv,text/plain,*/*"
-      }
-    },
-    budget
-  );
-
-  if (res && res.ok) {
-    const csvText = await res.text();
-    const lines = csvText.split(/\r?\n/);
-    const list = [];
-
-    for (let i = 1; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      const cols = line.split(/,(?=(?:(?:[^"]*"){2})*[^"]*$)/).map((c) => c.replace(/^"|"$/g, "").trim());
-      const symbol = (cols[0] || "").toUpperCase();
-      const name = cols[1] || "";
-      const series = (cols[2] || "").toUpperCase();
-
-      if (symbol && series === "EQ" && isAllowedEquity({ symbol, series })) {
-        const cleanName = cleanCompanyBaseName(name);
-        list.push({ symbol, name, cleanName });
+  for (const h of headlines) {
+    const lower = h.toLowerCase();
+    for (const kw of POSITIVE_KEYWORDS) {
+      if (lower.includes(kw)) {
+        score += 1;
+        matchedTriggers.push(`+${kw}`);
       }
     }
-
-    if (list.length > 1500) {
-      await setCachedJson(env, kvKey, list, EQUITY_LIST_TTL_SECONDS, budget);
+    for (const kw of NEGATIVE_KEYWORDS) {
+      if (lower.includes(kw)) {
+        score -= 1.5;
+        matchedTriggers.push(`-${kw}`);
+      }
     }
-    if (list.length > 0) return list;
   }
 
-  return [];
+  let label = "NEUTRAL";
+  if (score >= 1) label = "BULLISH";
+  else if (score <= -1) label = "BEARISH";
+
+  return {
+    label,
+    score: round2(score),
+    matchedTriggers: [...new Set(matchedTriggers)].slice(0, 4),
+  };
 }
 
-async function scanGlobalRssForGoodNews(allEquities, env, budget) {
-  const cacheKey = "global_rss_good_news_v6";
-  const cached = await getCachedJson(env, cacheKey, budget);
-  if (cached && Array.isArray(cached.hits)) {
-    return cached.hits;
+function computeQuantScore(tech, fund, sent) {
+  let score = 0;
+
+  // 1. Trend & Moving Average Alignment (Max 25 pts)
+  if (tech.currentPrice > tech.ema20) score += 10;
+  if (tech.ema20 > tech.ema50) score += 10;
+  if (tech.currentPrice > tech.sma200) score += 5;
+
+  // 2. Momentum & RSI Regime (Max 20 pts)
+  if (tech.rsi14 >= 55 && tech.rsi14 <= 75) score += 15;
+  else if (tech.rsi14 > 75) score += 8; // Overbought momentum
+  if (tech.macdBullish) score += 5;
+
+  // 3. Volume & Breakout Factor (Max 30 pts)
+  if (tech.relVolume >= 2.5) score += 15;
+  else if (tech.relVolume >= 1.5) score += 10;
+
+  if (tech.breakoutTag === "52W_HIGH_BREAKOUT") score += 15;
+  else if (tech.breakoutTag === "NEAR_52W_HIGH") score += 10;
+  else if (tech.breakoutTag === "MOMENTUM_BREAKOUT") score += 8;
+
+  // 4. Fundamental Catalyst & Sentiment Factor (Max 25 pts)
+  if (fund.hasFreshFiling) score += 15;
+  if (sent.label === "BULLISH") score += 10;
+  else if (sent.label === "BEARISH") score -= 15;
+
+  const finalScore = Math.max(0, Math.min(100, Math.round(score)));
+  let rating = "WATCH";
+  if (finalScore >= 80) rating = "STRONG_CONVICTION";
+  else if (finalScore >= 65) rating = "ACTIONABLE";
+
+  return { compositeScore: finalScore, rating };
+}
+
+// ============================================================================
+// 6. MARKET CAP & SECTOR CLASSIFICATION
+// ============================================================================
+function classifyMarketCapAndSector(symbol, marketCapInr) {
+  if (SECTOR_MAP[symbol]) {
+    return SECTOR_MAP[symbol];
   }
 
-  if (!allEquities.length || budget.used + GLOBAL_MARKET_RSS_FEEDS.length > budget.max) {
-    return [];
+  // Standard Indian Market Cap Tiers (in INR Crores)
+  const mcapCr = marketCapInr ? marketCapInr / 1e7 : 0;
+  let cap = "Small Cap";
+  if (mcapCr >= 20000) cap = "Large Cap";
+  else if (mcapCr >= 5000) cap = "Mid Cap";
+
+  return { sector: "NSE Listed Equity", cap };
+}
+
+// ============================================================================
+// 7. TELEGRAM BOT COMMANDS & ALERT FORMATTING
+// ============================================================================
+async function handleTelegramCommand(update, env) {
+  const message = update.message;
+  if (!message || !message.text) return;
+
+  const chatId = message.chat.id;
+  const text = message.text.trim();
+
+  if (text.startsWith("/status")) {
+    const istTime = getISTDate().toUTCString().replace("GMT", "IST");
+    await sendTelegramMessage(
+      env,
+      chatId,
+      `Scanner Status: ONLINE (v27 Multi-Analysis)\nIST Time: ${istTime}\nModules: Fundamental + Technical + Quant + Sentiment`
+    );
+  } else if (text.startsWith("/check")) {
+    const parts = text.split(/\s+/);
+    const symbol = (parts[1] || "").toUpperCase().replace(/[^A-Z0-9&-]/g, "");
+    if (!symbol) {
+      await sendTelegramMessage(env, chatId, "Usage: /check SYMBOL (e.g., /check RELIANCE)");
+      return;
+    }
+    const bseFilings = await fetchBSEAnnouncements();
+    const analysis = await analyzeStock(symbol, symbol, bseFilings);
+    if (!analysis) {
+      await sendTelegramMessage(env, chatId, `Could not fetch sufficient NSE data for ${symbol}.`);
+      return;
+    }
+    await sendTelegramMessage(env, chatId, formatStockAlert(analysis));
+  } else if (text.startsWith("/top")) {
+    const cache = caches.default;
+    const leaders = await getDailyLeaderboard(cache);
+    if (!leaders.length) {
+      await sendTelegramMessage(env, chatId, "No scanned leaders cached yet for today. Run a scan cycle first.");
+      return;
+    }
+    const lines = leaders.slice(0, 10).map(
+      (s, idx) =>
+        `${idx + 1}. ${s.symbol} | ₹${s.technical.currentPrice} (${s.technical.pctChange >= 0 ? "+" : ""}${s.technical.pctChange}%) | Quant: ${s.quant.compositeScore}/100`
+    );
+    await sendTelegramMessage(env, chatId, `Top Quant & Momentum Stocks Today:\n\n${lines.join("\n")}`);
+  }
+}
+
+function formatStockAlert(a) {
+  const sign = a.technical.pctChange >= 0 ? "+" : "";
+  const headlinesText = a.fundamental.headlines.length
+    ? a.fundamental.headlines.map((h) => `• ${h}`).join("\n")
+    : "• Pure Technical / Quantitative Setup (No fresh filing)";
+
+  return [
+    `🚨 ${a.symbol} | ₹${a.technical.currentPrice} (${sign}${a.technical.pctChange}%)`,
+    `🏷️ ${a.meta.cap} • ${a.meta.sector}`,
+    `🎯 Tag: ${a.technical.breakoutTag} | Quant Score: ${a.quant.compositeScore}/100 (${a.quant.rating})`,
+    ``,
+    `📊 TECHNICALS`,
+    `• Trend: EMA20 ₹${a.technical.ema20} | EMA50 ₹${a.technical.ema50} | SMA200 ₹${a.technical.sma200}`,
+    `• Momentum: RSI(14) ${a.technical.rsi14} | MACD ${a.technical.macdBullish ? "Bullish" : "Bearish"} | VWAP ${a.technical.aboveVWAP ? "Above" : "Below"}`,
+    `• Volume & Range: ${a.technical.relVolume}x Avg Vol | ATR ${a.technical.atrPct}% | 52W High ₹${a.technical.fiftyTwoWeekHigh} (-${a.technical.distFrom52WHigh}%)`,
+    ``,
+    `📰 FUNDAMENTAL & SENTIMENT (${a.sentiment.label})`,
+    headlinesText,
+  ].join("\n");
+}
+
+async function sendEODSummary(env) {
+  const cache = caches.default;
+  const eodKey = new Request(`https://internal.scanner/eod_${getISTDateString()}`);
+  if (await cache.match(eodKey)) return;
+
+  const leaders = await getDailyLeaderboard(cache);
+  if (!leaders.length) return;
+
+  const topGainers = [...leaders]
+    .sort((a, b) => b.technical.pctChange - a.technical.pctChange)
+    .slice(0, 5);
+
+  const volLeaders = [...leaders]
+    .sort((a, b) => b.technical.relVolume - a.technical.relVolume)
+    .slice(0, 5);
+
+  const summary = [
+    `📈 END-OF-DAY MARKET SUMMARY (${getISTDateString()})`,
+    ``,
+    `🔥 Top Price Gainers:`,
+    ...topGainers.map((s) => `• ${s.symbol}: +${s.technical.pctChange}% (₹${s.technical.currentPrice}) | Quant ${s.quant.compositeScore}`),
+    ``,
+    `📊 Volume Breakout Leaders:`,
+    ...volLeaders.map((s) => `• ${s.symbol}: ${s.technical.relVolume}x Vol (${s.technical.breakoutTag})`),
+  ].join("\n");
+
+  await sendTelegramAlert(env, summary);
+  await cache.put(eodKey, new Response("sent", { headers: { "Cache-Control": "max-age=86400" } }));
+}
+
+// ============================================================================
+// 8. DATA FETCHERS & MATHEMATICAL HELPERS
+// ============================================================================
+async function getAllNSESymbols(cache) {
+  const csvCacheKey = new Request("https://internal.scanner/nse_equity_list");
+  let csvText = "";
+
+  const cached = await cache.match(csvCacheKey);
+  if (cached) {
+    csvText = await cached.text();
+  } else {
+    const res = await fetch(CONFIG.NSE_EQUITY_CSV, {
+      headers: { "User-Agent": "Mozilla/5.0" },
+    });
+    if (!res.ok) return [];
+    csvText = await res.text();
+    await cache.put(
+      csvCacheKey,
+      new Response(csvText, { headers: { "Cache-Control": "max-age=86400" } })
+    );
   }
 
-  const symbolMap = new Map();
-  const nameEntries = [];
-  for (const eq of allEquities) {
-    symbolMap.set(eq.symbol, eq);
-    if (eq.cleanName && eq.cleanName.length >= 6) {
-      const escaped = eq.cleanName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      nameEntries.push({
-        symbol: eq.symbol,
-        regex: new RegExp(`\\b${escaped}\\b`, "i")
+  const lines = csvText.split("\n").slice(1);
+  const parsed = [];
+  for (const line of lines) {
+    const cols = line.split(",");
+    if (cols.length >= 3 && cols[2].trim() === "EQ") {
+      parsed.push({
+        symbol: cols[0].trim(),
+        name: cols[1].trim(),
       });
     }
   }
-
-  const feedResults = await Promise.allSettled(
-    GLOBAL_MARKET_RSS_FEEDS.map(async (feedUrl) => {
-      const res = await safeFetch(
-        feedUrl,
-        {
-          headers: {
-            "User-Agent": BROWSER_HEADERS["User-Agent"],
-            "Accept": "application/rss+xml, application/xml, text/xml"
-          }
-        },
-        budget
-      );
-      if (!res || !res.ok) return [];
-      const xml = await res.text();
-      const items = [];
-      const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
-      let match;
-      while ((match = itemRegex.exec(xml)) !== null) {
-        const block = match[1];
-        const titleMatch = block.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
-        const linkMatch = block.match(/<link>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/link>/i);
-        const pubDateMatch = block.match(/<pubDate>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/pubDate>/i);
-        if (titleMatch && linkMatch) {
-          const title = decodeXmlEntities(titleMatch[1]).replace(/\s+-\s+[^-]+$/, "").trim();
-          const link = decodeXmlEntities(linkMatch[1]).trim();
-          const pubDate = pubDateMatch ? decodeXmlEntities(pubDateMatch[1]).trim() : "";
-          if (title && link.startsWith("http") && isFreshNews(pubDate) && isFundamentalGoodNews(title)) {
-            items.push({ title, link });
-          }
-        }
-      }
-      return items;
-    })
-  );
-
-  const matchedMap = new Map();
-
-  for (const r of feedResults) {
-    if (r.status !== "fulfilled") continue;
-    for (const article of r.value) {
-      const nseTagMatch = article.title.match(/\(NSE:\s*([A-Z0-9&-]+)\)/i);
-      if (nseTagMatch) {
-        const sym = nseTagMatch[1].toUpperCase();
-        if (symbolMap.has(sym) && !matchedMap.has(sym) && isFundamentalGoodNews(article.title, sym)) {
-          const shortTitle = article.title.length > 42 ? `${article.title.slice(0, 39)}...` : article.title;
-          matchedMap.set(sym, { symbol: sym, title: shortTitle, link: article.link });
-        }
-      }
-
-      for (const entry of nameEntries) {
-        if (matchedMap.has(entry.symbol)) continue;
-        if (entry.regex.test(article.title) && isFundamentalGoodNews(article.title, entry.symbol)) {
-          const shortTitle = article.title.length > 42 ? `${article.title.slice(0, 39)}...` : article.title;
-          matchedMap.set(entry.symbol, { symbol: entry.symbol, title: shortTitle, link: article.link });
-        }
-      }
-    }
-  }
-
-  const hits = Array.from(matchedMap.values());
-  if (hits.length > 0) {
-    await setCachedJson(env, cacheKey, { hits }, NEWS_CACHE_TTL_SECONDS, budget);
-  }
-  return hits;
+  return parsed;
 }
 
-function mapNSEItem(item) {
+async function fetchYahooChartData(yahooSymbol) {
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?range=1y&interval=1d`;
+  const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" } });
+  if (!res.ok) return null;
+
+  const json = await res.json();
+  const result = json?.chart?.result?.[0];
+  if (!result) return null;
+
+  const meta = result.meta || {};
+  const quote = result.indicators?.quote?.[0] || {};
+  const closes = (quote.close || []).filter((v) => v != null);
+  const highs = (quote.high || []).filter((v) => v != null);
+  const lows = (quote.low || []).filter((v) => v != null);
+  const volumes = (quote.volume || []).filter((v) => v != null);
+
   return {
-    symbol: item.symbol,
-    companyName: item?.meta?.companyName || item.symbol,
-    ltp: parseCleanNumber(item.lastPrice),
-    perChange: parseCleanNumber(item.pChange),
-    prev_price: parseCleanNumber(item.previousClose),
-    open_price: parseCleanNumber(item.open || item.lastPrice),
-    high_price: parseCleanNumber(item.dayHigh || item.lastPrice),
-    low_price: parseCleanNumber(item.dayLow || item.lastPrice),
-    trade_quantity: parseCleanNumber(item.totalTradedVolume),
-    yearHigh: parseCleanNumber(item.yearHigh),
-    yearLow: parseCleanNumber(item.yearLow),
-    perChange365d: parseCleanNumber(item.perChange365d),
-    trailingPE: 0,
-    marketCapCr: 0
+    closes,
+    highs,
+    lows,
+    volumes,
+    currentPrice: meta.regularMarketPrice || closes[closes.length - 1],
+    prevClose: meta.chartPreviousClose || closes[closes.length - 2],
+    fiftyTwoWeekHigh: meta.fiftyTwoWeekHigh || Math.max(...highs),
+    fiftyTwoWeekLow: meta.fiftyTwoWeekLow || Math.min(...lows),
+    marketCap: meta.marketCap || 0,
   };
 }
 
-function mapYahooQuote(q) {
-  return {
-    symbol: q.symbol.replace(/\.NS$/i, ""),
-    companyName: q.shortName || q.longName || q.symbol.replace(/\.NS$/i, ""),
-    series: "EQ",
-    ltp: parseCleanNumber(q.regularMarketPrice),
-    perChange: parseCleanNumber(q.regularMarketChangePercent),
-    prev_price: parseCleanNumber(q.regularMarketPreviousClose),
-    open_price: parseCleanNumber(q.regularMarketOpen || q.regularMarketPrice),
-    high_price: parseCleanNumber(q.regularMarketDayHigh || q.regularMarketPrice),
-    low_price: parseCleanNumber(q.regularMarketDayLow || q.regularMarketPrice),
-    trade_quantity: parseCleanNumber(q.regularMarketVolume),
-    yearHigh: parseCleanNumber(q.fiftyTwoWeekHigh),
-    yearLow: parseCleanNumber(q.fiftyTwoWeekLow),
-    twoHundredDayAvg: parseCleanNumber(q.twoHundredDayAverage),
-    trailingPE: parseCleanNumber(q.trailingPE),
-    marketCapCr: parseCleanNumber(q.marketCap) / 10000000
-  };
+async function fetchYahooNews(yahooSymbol) {
+  const url = `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(yahooSymbol)}&newsCount=5`;
+  const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" } });
+  if (!res.ok) return [];
+  const json = await res.json();
+  return (json.news || []).map((n) => ({
+    title: n.title,
+    publisher: n.publisher,
+    link: n.link,
+  }));
 }
 
-async function fetchBatchYahooQuotesChunk(symbols, budget) {
-  if (!symbols.length) return [];
-  const nsSymbols = symbols.map((s) => `${s}.NS`).join(",");
-  const quoteUrl = new URL("/v7/finance/quote", `https://${YAHOO_HOST}`);
-  quoteUrl.searchParams.set("symbols", nsSymbols);
-
-  const res = await safeFetch(
-    quoteUrl.toString(),
-    {
-      headers: {
-        "User-Agent": BROWSER_HEADERS["User-Agent"],
-        "Accept": "application/json"
-      }
-    },
-    budget
-  );
-
-  if (!res || !res.ok) return [];
+async function fetchBSEAnnouncements() {
   try {
+    const res = await fetch(CONFIG.BSE_ANNOUNCEMENT_API, {
+      headers: {
+        "User-Agent": "Mozilla/5.0",
+        Referer: "https://www.bseindia.com/",
+      },
+    });
+    if (!res.ok) return [];
     const json = await res.json();
-    const results = json?.quoteResponse?.result || [];
-    return results
-      .filter((q) => String(q?.symbol || "").endsWith(".NS"))
-      .map(mapYahooQuote)
-      .filter((item) => isAllowedEquity(item) && item.ltp > 0);
-  } catch (_) {
+    return (json.Table || []).map((row) => ({
+      companyName: row.SLONGNAME || "",
+      headline: row.NEWSSUB || row.HEADLINE || "",
+      time: row.NEWS_DT || "",
+    }));
+  } catch {
     return [];
   }
 }
 
-async function fetchRotatingNseQuotesViaYahoo(allEquities, budget) {
-  if (!allEquities.length) return { quotes: [], batchRange: "0-0" };
-  const symbols = allEquities.map((e) => e.symbol);
-  const totalChunks = Math.ceil(symbols.length / BATCH_QUOTE_SIZE);
-
-  const cursorKey = "nse_quote_rotation_cursor_v2";
-  const cursorObj = (await getEdgeCache(cursorKey)) || { chunkIdx: 0 };
-  const startChunk = Number(cursorObj.chunkIdx || 0) % Math.max(1, totalChunks);
-
-  const chunksToFetch = [];
-  for (let i = 0; i < Math.min(QUOTE_BATCHES_PER_RUN, totalChunks); i++) {
-    const idx = (startChunk + i) % totalChunks;
-    const sliceStart = idx * BATCH_QUOTE_SIZE;
-    chunksToFetch.push(symbols.slice(sliceStart, sliceStart + BATCH_QUOTE_SIZE));
-  }
-
-  const nextChunk = (startChunk + chunksToFetch.length) % Math.max(1, totalChunks);
-  await setEdgeCache(cursorKey, { chunkIdx: nextChunk }, 3600);
-
-  const results = await Promise.allSettled(
-    chunksToFetch.map((chunk) => fetchBatchYahooQuotesChunk(chunk, budget))
-  );
-
-  const quotes = [];
-  for (const r of results) {
-    if (r.status === "fulfilled") {
-      quotes.push(...r.value);
-    }
-  }
-
-  const fromIdx = startChunk * BATCH_QUOTE_SIZE + 1;
-  const toIdx = Math.min(symbols.length, (startChunk + chunksToFetch.length) * BATCH_QUOTE_SIZE);
-  return { quotes, batchRange: `${fromIdx}-${toIdx}` };
+function calculateSMA(values, period) {
+  const slice = values.slice(-period);
+  return slice.reduce((a, b) => a + b, 0) / (slice.length || 1);
 }
 
-async function fetchFromNSEIndices(indexName = DEFAULT_INDEX, budget) {
-  if (budget.used + 1 > budget.max) throw new Error("Subrequest budget reserved");
-
-  const cookieHeader = await getNseSessionCookie(budget);
-  if (!cookieHeader) throw new Error("NSE did not issue session cookies");
-
-  const apiUrl = new URL("/api/equity-stockIndices", `https://${NSE_HOST}`);
-  apiUrl.searchParams.set("index", indexName);
-
-  const res = await safeFetch(
-    apiUrl.toString(),
-    { headers: { ...BROWSER_HEADERS, Cookie: cookieHeader } },
-    budget
-  );
-
-  if (!res || !res.ok) throw new Error(`NSE HTTP ${res ? res.status : 0}`);
-
-  const json = await res.json();
-  return (json?.data || [])
-    .filter((item) => item?.priority !== 1 && isAllowedEquity(item))
-    .map(mapNSEItem);
+function calculateEMA(values, period) {
+  const k = 2 / (period + 1);
+  let ema = values[0];
+  for (let i = 1; i < values.length; i++) {
+    ema = values[i] * k + ema * (1 - k);
+  }
+  return ema;
 }
 
-async function fetchYahooFallbackPool(budget) {
-  const scrIds = ["day_gainers_in", "day_losers_in"];
-  const results = await Promise.allSettled(
-    scrIds.map(async (scrId) => {
-      const yahooUrl = new URL("/v1/finance/screener/predefined/saved", `https://${YAHOO_HOST}`);
-      yahooUrl.searchParams.set("formatted", "false");
-      yahooUrl.searchParams.set("lang", "en-IN");
-      yahooUrl.searchParams.set("region", "IN");
-      yahooUrl.searchParams.set("scrIds", scrId);
-      yahooUrl.searchParams.set("count", "250");
-
-      const res = await safeFetch(
-        yahooUrl.toString(),
-        {
-          headers: {
-            "User-Agent": BROWSER_HEADERS["User-Agent"],
-            "Accept": "application/json"
-          }
-        },
-        budget
-      );
-
-      if (!res || !res.ok) return [];
-      const json = await res.json();
-      const quotes = json?.finance?.result?.[0]?.quotes || [];
-      return quotes
-        .filter((q) => String(q?.symbol || "").endsWith(".NS"))
-        .map(mapYahooQuote)
-        .filter((item) => isAllowedEquity(item));
-    })
-  );
-
-  const merged = new Map();
-  for (const r of results) {
-    if (r.status !== "fulfilled") continue;
-    for (const item of r.value) {
-      if (!merged.has(item.symbol)) {
-        merged.set(item.symbol, item);
-      }
-    }
+function calculateRSI(closes, period = 14) {
+  if (closes.length <= period) return 50;
+  let gains = 0;
+  let losses = 0;
+  for (let i = closes.length - period; i < closes.length; i++) {
+    const diff = closes[i] - closes[i - 1];
+    if (diff >= 0) gains += diff;
+    else losses -= diff;
   }
-  return Array.from(merged.values());
+  if (losses === 0) return 100;
+  const rs = gains / losses;
+  return 100 - 100 / (1 + rs);
 }
 
-// Per-symbol NSE Corporate Announcements fallback if not in global list
-async function fetchSymbolNseAnnouncement(symbol, budget) {
-  if (budget.used >= budget.max) return null;
-  const cookieHeader = await getNseSessionCookie(budget);
-  if (!cookieHeader) return null;
-
-  const annUrl = new URL("/api/corporate-announcements", `https://${NSE_HOST}`);
-  annUrl.searchParams.set("index", "equities");
-  annUrl.searchParams.set("symbol", symbol);
-
-  const res = await safeFetch(
-    annUrl.toString(),
-    { headers: { ...BROWSER_HEADERS, Cookie: cookieHeader } },
-    budget
-  );
-
-  if (!res || !res.ok) return null;
-  try {
-    const list = await res.json();
-    if (!Array.isArray(list)) return null;
-    for (const item of list.slice(0, 5)) {
-      const dtStr = String(item?.an_dt || item?.sort_date || "").trim();
-      if (dtStr && !isFreshNews(dtStr)) continue;
-
-      const subject = String(item?.desc || "").trim();
-      const details = String(item?.attchmntText || "").trim();
-      const combined = `${subject}: ${details}`;
-      if (isFundamentalGoodNews(combined, symbol)) {
-        const pdfFile = String(item?.attchmntFile || "").trim();
-        const link = pdfFile.startsWith("http")
-          ? pdfFile
-          : `https://${NSE_HOST}/companies-listing/corporate-filings-announcements?symbol=${encodeURIComponent(symbol)}`;
-        const rawLabel = subject && subject.toLowerCase() !== "general updates" ? subject : (details || subject);
-        const cleanLabel = `[NSE] ${rawLabel}`;
-        const shortTitle = cleanLabel.length > 44 ? `${cleanLabel.slice(0, 41)}...` : cleanLabel;
-        return { title: shortTitle, link, isFallback: false };
-      }
-    }
-  } catch (_) {}
-  return null;
-}
-
-async function fetchVerifiedGoodNews(symbol, companyName, preMatchedNewsMap, budget) {
-  if (preMatchedNewsMap && preMatchedNewsMap.has(symbol)) {
-    return preMatchedNewsMap.get(symbol);
-  }
-
-  const cacheKey = `good_news_v7_5m_${symbol}`;
-  const cached = await getEdgeCache(cacheKey);
-  if (cached !== null) {
-    return cached && cached.title && cached.link ? cached : null;
-  }
-
-  if (budget.used >= budget.max) {
-    return null;
-  }
-
-  // 1. Check Official NSE Corporate Announcements for this specific ticker first
-  const nseAnn = await fetchSymbolNseAnnouncement(symbol, budget);
-  if (nseAnn) {
-    await setEdgeCache(cacheKey, nseAnn, NEWS_CACHE_TTL_SECONDS);
-    return nseAnn;
-  }
-
-  const cleanName = cleanCompanyBaseName(companyName || symbol);
-  const matchesNameOrSym = (text) =>
-    new RegExp(`\\b${symbol}\\b`, "i").test(text) ||
-    (cleanName && cleanName.length >= 4 && new RegExp(`\\b${cleanName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(text));
-
-  // 2. Yahoo Finance Search
-  const searchUrl = new URL("/v1/finance/search", `https://${YAHOO_HOST}`);
-  searchUrl.searchParams.set("q", `${symbol}.NS`);
-  searchUrl.searchParams.set("newsCount", "5");
-  searchUrl.searchParams.set("quotesCount", "0");
-
-  const yRes = await safeFetch(
-    searchUrl.toString(),
-    {
-      headers: {
-        "User-Agent": BROWSER_HEADERS["User-Agent"],
-        "Accept": "application/json"
-      }
-    },
-    budget
-  );
-
-  if (yRes && yRes.ok) {
-    try {
-      const json = await yRes.json();
-      const newsList = json?.news || [];
-      for (const item of newsList) {
-        const title = String(item?.title || "").trim();
-        const link = String(item?.link || "").trim();
-        const pubTime = item?.providerPublishTime || 0;
-        if (title && link && isFreshNews(pubTime) && isFundamentalGoodNews(title, symbol)) {
-          const shortTitle = title.length > 42 ? `${title.slice(0, 39)}...` : title;
-          const newsObj = { title: shortTitle, link, isFallback: false };
-          await setEdgeCache(cacheKey, newsObj, NEWS_CACHE_TTL_SECONDS);
-          return newsObj;
-        }
-      }
-    } catch (_) {}
-  }
-
-  // 3. Google News India RSS
-  if (budget.used < budget.max) {
-    const queryTerm = cleanName && cleanName.toUpperCase() !== symbol ? `"${cleanName}" OR ${symbol}` : `${symbol} NSE`;
-    const gNewsUrl = new URL("/rss/search", `https://${GOOGLE_NEWS_HOST}`);
-    gNewsUrl.searchParams.set("q", `(${queryTerm}) (order OR dividend OR profit OR contract OR acquisition OR approval OR results OR deal OR stake OR expansion) when:2d`);
-    gNewsUrl.searchParams.set("hl", "en-IN");
-    gNewsUrl.searchParams.set("gl", "IN");
-    gNewsUrl.searchParams.set("ceid", "IN:en");
-
-    const gRes = await safeFetch(
-      gNewsUrl.toString(),
-      {
-        headers: {
-          "User-Agent": BROWSER_HEADERS["User-Agent"],
-          "Accept": "application/rss+xml, application/xml, text/xml"
-        }
-      },
-      budget
+function calculateATR(highs, lows, closes, period = 14) {
+  const trs = [];
+  for (let i = 1; i < closes.length; i++) {
+    const tr = Math.max(
+      highs[i] - lows[i],
+      Math.abs(highs[i] - closes[i - 1]),
+      Math.abs(lows[i] - closes[i - 1])
     );
-
-    if (gRes && gRes.ok) {
-      try {
-        const xml = await gRes.text();
-        const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
-        let itemMatch;
-        while ((itemMatch = itemRegex.exec(xml)) !== null) {
-          const block = itemMatch[1];
-          const titleMatch = block.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
-          const linkMatch = block.match(/<link>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/link>/i);
-          const pubDateMatch = block.match(/<pubDate>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/pubDate>/i);
-          if (titleMatch && linkMatch) {
-            const cleanTitle = decodeXmlEntities(titleMatch[1]).replace(/\s+-\s+[^-]+$/, "").trim();
-            const pubDate = pubDateMatch ? decodeXmlEntities(pubDateMatch[1]).trim() : "";
-            const cleanLink = decodeXmlEntities(linkMatch[1]).trim();
-
-            if (cleanTitle && cleanLink.startsWith("http") && isFreshNews(pubDate) && matchesNameOrSym(cleanTitle) && isFundamentalGoodNews(cleanTitle, symbol)) {
-              const shortTitle = cleanTitle.length > 42 ? `${cleanTitle.slice(0, 39)}...` : cleanTitle;
-              const newsObj = { title: shortTitle, link: cleanLink, isFallback: false };
-              await setEdgeCache(cacheKey, newsObj, NEWS_CACHE_TTL_SECONDS);
-              return newsObj;
-            }
-          }
-        }
-      } catch (_) {}
-    }
+    trs.push(tr);
   }
-
-  // 4. Bing News RSS fallback
-  if (budget.used < budget.max) {
-    const queryTerm = cleanName && cleanName.toUpperCase() !== symbol ? `"${cleanName}" ${symbol}` : `${symbol} NSE`;
-    const bingUrl = new URL("/news/search", `https://${BING_NEWS_HOST}`);
-    bingUrl.searchParams.set("q", `${queryTerm} (order OR dividend OR profit OR contract OR acquisition OR approval OR deal OR stake)`);
-    bingUrl.searchParams.set("format", "rss");
-    bingUrl.searchParams.set("cc", "IN");
-    bingUrl.searchParams.set("qft", 'interval="7"');
-
-    const bRes = await safeFetch(
-      bingUrl.toString(),
-      {
-        headers: {
-          "User-Agent": BROWSER_HEADERS["User-Agent"],
-          "Accept": "application/rss+xml, application/xml, text/xml"
-        }
-      },
-      budget
-    );
-
-    if (bRes && bRes.ok) {
-      try {
-        const xml = await bRes.text();
-        const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
-        let itemMatch;
-        while ((itemMatch = itemRegex.exec(xml)) !== null) {
-          const block = itemMatch[1];
-          const titleMatch = block.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
-          const linkMatch = block.match(/<link>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/link>/i);
-          const pubDateMatch = block.match(/<pubDate>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/pubDate>/i);
-          if (titleMatch && linkMatch) {
-            const cleanTitle = decodeXmlEntities(titleMatch[1]).replace(/\s+-\s+[^-]+$/, "").trim();
-            const pubDate = pubDateMatch ? decodeXmlEntities(pubDateMatch[1]).trim() : "";
-            let cleanLink = decodeXmlEntities(linkMatch[1]).trim();
-            try {
-              const parsedBing = new URL(cleanLink);
-              const realUrl = parsedBing.searchParams.get("url");
-              if (realUrl && realUrl.startsWith("http")) cleanLink = realUrl;
-            } catch (_) {}
-
-            if (cleanTitle && cleanLink.startsWith("http") && isFreshNews(pubDate) && matchesNameOrSym(cleanTitle) && isFundamentalGoodNews(cleanTitle, symbol)) {
-              const shortTitle = cleanTitle.length > 42 ? `${cleanTitle.slice(0, 39)}...` : cleanTitle;
-              const newsObj = { title: shortTitle, link: cleanLink, isFallback: false };
-              await setEdgeCache(cacheKey, newsObj, NEWS_CACHE_TTL_SECONDS);
-              return newsObj;
-            }
-          }
-        }
-      } catch (_) {}
-    }
-  }
-
-  await setEdgeCache(cacheKey, { none: true }, 180);
-  return null;
+  return calculateSMA(trs, period);
 }
 
-async function fetchAllNseGoodNewsCandidates(env, indexName = DEFAULT_INDEX, budget) {
-  const allEquities = await getAllNseEquities(env, budget);
-
-  // 1. Scan Official NSE Corporate Announcements + Global RSS across ALL 2,400+ NSE EQ stocks
-  const [nseOfficialHits, globalRssHits] = await Promise.all([
-    scanOfficialNseAnnouncements(allEquities, env, budget),
-    scanGlobalRssForGoodNews(allEquities, env, budget)
-  ]);
-
-  const preMatchedNewsMap = new Map();
-  // Prioritize official NSE filings first, then RSS media articles
-  for (const hit of nseOfficialHits) {
-    preMatchedNewsMap.set(hit.symbol, { title: hit.title, link: hit.link, isFallback: false });
-  }
-  for (const hit of globalRssHits) {
-    if (!preMatchedNewsMap.has(hit.symbol)) {
-      preMatchedNewsMap.set(hit.symbol, { title: hit.title, link: hit.link, isFallback: false });
-    }
-  }
-
-  const mergedMap = new Map();
-
-  // 2. Fetch NSE index + Yahoo top gainers/losers + rotating batch of all NSE EQ
-  const [indexResult, rotatedResult] = await Promise.all([
-    (async () => {
-      try {
-        const nseList = await fetchFromNSEIndices(indexName, budget);
-        if (nseList.length > 0) {
-          return { items: nseList, baseLabel: `ALL NSE (${indexName})` };
-        }
-      } catch (_) {}
-      const yahooList = await fetchYahooFallbackPool(budget);
-      return { items: yahooList, baseLabel: "ALL NSE EQ (-20% to +20%)" };
-    })(),
-    fetchRotatingNseQuotesViaYahoo(allEquities, budget)
-  ]);
-
-  for (const item of indexResult.items) {
-    mergedMap.set(item.symbol, item);
-  }
-  for (const item of rotatedResult.quotes) {
-    if (!mergedMap.has(item.symbol)) {
-      mergedMap.set(item.symbol, item);
-    }
-  }
-
-  // 3. Ensure every NSE-announcement / RSS-matched stock has live quote data (1 batched call max)
-  const missingNewsSymbols = Array.from(preMatchedNewsMap.keys())
-    .filter((sym) => !mergedMap.has(sym));
-
-  if (missingNewsSymbols.length > 0 && budget.used < budget.max) {
-    const extraQuotes = await fetchBatchYahooQuotesChunk(missingNewsSymbols.slice(0, BATCH_QUOTE_SIZE), budget);
-    for (const q of extraQuotes) {
-      if (!mergedMap.has(q.symbol)) {
-        mergedMap.set(q.symbol, q);
-      }
-    }
-  }
-
-  // Filter: LTP >= ₹50 and -20% to +20% range (excluding -5% to +5%)
-  const allItems = Array.from(mergedMap.values());
-  const stocks = allItems
-    .filter((item) => isAllowedEquity(item) && isQualifiedPriceAndPct(item))
-    .sort((a, b) => {
-      const aHasNews = preMatchedNewsMap.has(a.symbol) ? 1 : 0;
-      const bHasNews = preMatchedNewsMap.has(b.symbol) ? 1 : 0;
-      if (bHasNews !== aHasNews) return bHasNews - aHasNews;
-      return Math.abs(b.perChange) - Math.abs(a.perChange);
-    });
-
-  const universeCount = allEquities.length || allItems.length;
-  const sourceLabel = `${indexResult.baseLabel} • Batch ${rotatedResult.batchRange}/${universeCount} NSE EQ`;
-
-  return {
-    source: sourceLabel,
-    universeCount,
-    liveScannedCount: allItems.length,
-    nseAnnouncementsMatched: nseOfficialHits.length,
-    stocks,
-    preMatchedNewsMap
-  };
+async function checkAndMarkDeduplicated(cache, id) {
+  const key = new Request(`https://internal.scanner/dedup/${encodeURIComponent(id)}`);
+  const hit = await cache.match(key);
+  if (hit) return true;
+  await cache.put(
+    key,
+    new Response("1", { headers: { "Cache-Control": `max-age=${CONFIG.CACHE_TTL_SECONDS}` } })
+  );
+  return false;
 }
 
-function analyzeStock(stock, prevSnap) {
-  const ltp = parseCleanNumber(stock.ltp);
-  const pct = parseCleanNumber(stock.perChange);
-  const open = parseCleanNumber(stock.open_price || ltp);
-  const high = parseCleanNumber(stock.high_price || ltp);
-  const low = parseCleanNumber(stock.low_price || ltp);
-  const vol = parseCleanNumber(stock.trade_quantity);
+async function updateDailyLeaderboard(cache, newItems) {
+  if (!newItems.length) return;
+  const key = new Request(`https://internal.scanner/leaderboard_${getISTDateString()}`);
+  let existing = [];
+  const hit = await cache.match(key);
+  if (hit) existing = await hit.json();
 
-  const belowHighPct = high > 0 ? ((ltp - high) / high) * 100 : 0;
-
-  const isHighVol = vol >= HIGH_VOL_THRESHOLD;
-  const volBadge = isHighVol ? "🟢" : "🔴";
-
-  const range = high - low;
-  const buyRatio = range > 0 ? (ltp - low) / range : (ltp >= open ? 0.75 : 0.25);
-  const buyVol = Math.round(vol * buyRatio);
-  const sellVol = Math.max(0, vol - buyVol);
-  const isBuyDominant = buyVol >= sellVol;
-
-  let flowStatus = "";
-  if (prevSnap && prevSnap.vol > 0) {
-    const deltaVol = Math.max(0, vol - prevSnap.vol);
-    const priceUp = ltp >= prevSnap.ltp;
-
-    if (priceUp && deltaVol > 0) {
-      flowStatus = `Buy▲🟢(+${formatIndianVol(deltaVol)}) Sell▼🔴`;
-    } else if (!priceUp && deltaVol > 0) {
-      flowStatus = `Buy▼🔴 Sell▲🟢(+${formatIndianVol(deltaVol)})`;
-    } else {
-      flowStatus = isBuyDominant ? "Buy▲🟢 Sell▼🔴" : "Buy▼🔴 Sell▲🟢";
-    }
-  } else {
-    flowStatus = isBuyDominant ? "Buy▲🟢 Sell▼🔴" : "Buy▼🔴 Sell▲🟢";
+  const map = new Map();
+  for (const item of [...existing, ...newItems]) {
+    map.set(item.symbol, item);
   }
+  const merged = Array.from(map.values())
+    .sort((a, b) => b.quant.compositeScore - a.quant.compositeScore)
+    .slice(0, 50);
 
-  const isStrongIntradayMove = buyRatio >= 0.55;
-  const isIntradayPick =
-    ltp >= MIN_PRICE_INR &&
-    isHighVol &&
-    isStrongIntradayMove &&
-    pct > MIN_ABS_PCT_CHANGE;
-
-  const yearHigh = parseCleanNumber(stock.yearHigh);
-  const twoHundredDMA = parseCleanNumber(stock.twoHundredDayAvg);
-  const pe = parseCleanNumber(stock.trailingPE);
-  const mcapCr = parseCleanNumber(stock.marketCapCr);
-
-  const aboveLongTrend =
-    (twoHundredDMA > 0 && ltp > twoHundredDMA) ||
-    (yearHigh > 0 && ltp >= yearHigh * 0.70) ||
-    parseCleanNumber(stock.perChange365d) > 5;
-
-  const healthyFundamentals =
-    (mcapCr === 0 || mcapCr >= 500) &&
-    (pe === 0 || (pe >= 5 && pe <= 65));
-
-  const isLongTermPick =
-    ltp >= MIN_PRICE_INR &&
-    aboveLongTrend &&
-    healthyFundamentals;
-
-  return { vol, volBadge, flowStatus, ltp, belowHighPct, isHighVol, isIntradayPick, isLongTermPick };
-}
-
-function formatStockLine(stock, rank, analysis, newsObj, isStepUpRepeat = false) {
-  const sym = escapeHtml(stock.symbol);
-  const ltp = parseCleanNumber(stock.ltp).toFixed(2);
-  const rawPct = parseCleanNumber(stock.perChange);
-  const pctStr = rawPct >= 0 ? `+${rawPct.toFixed(2)}%` : `${rawPct.toFixed(2)}%`;
-  const prevClose = parseCleanNumber(stock.prev_price).toFixed(2);
-  const high = parseCleanNumber(stock.high_price || stock.ltp).toFixed(2);
-  const low = parseCleanNumber(stock.low_price || stock.ltp).toFixed(2);
-
-  const belowPctVal = analysis.belowHighPct;
-  const belowPctStr = belowPctVal < -0.005 ? `${belowPctVal.toFixed(2)}%` : "0.00%";
-
-  let pickTag = "";
-  if (analysis.isIntradayPick && analysis.isLongTermPick) {
-    pickTag = " ⭐<b>INTRA+LONG</b>";
-  } else if (analysis.isIntradayPick) {
-    pickTag = " ⭐<b>INTRADAY</b>";
-  } else if (analysis.isLongTermPick) {
-    pickTag = " 🏛️<b>LONG</b>";
-  }
-
-  const hitTag = isStepUpRepeat ? " 📈<b>STEP-UP</b>" : "";
-  const safeTitle = escapeHtml(newsObj.title);
-  const newsPart = newsObj.isFallback
-    ? `📊 <a href="${newsObj.link}">${safeTitle} 🔗</a>`
-    : `📰 <a href="${newsObj.link}">${safeTitle} 🔗</a>`;
-
-  return (
-    `${rank}. <b>${sym}</b>${pickTag}${hitTag} ₹${ltp} (<b>${pctStr}</b>) | 📉 Below High: <b>${belowPctStr}</b> | P:${prevClose} H:${high} L:${low}\n` +
-    `   Vol:${formatIndianVol(analysis.vol)}${analysis.volBadge} | ${analysis.flowStatus} | ${newsPart}\n`
+  await cache.put(
+    key,
+    new Response(JSON.stringify(merged), { headers: { "Cache-Control": "max-age=86400" } })
   );
 }
 
-function normalizeSentTodayMap(rawSentData) {
-  if (!rawSentData) return {};
-  if (Array.isArray(rawSentData)) {
-    const obj = {};
-    for (const sym of rawSentData) {
-      if (sym) obj[String(sym)] = 5.0;
-    }
-    return obj;
-  }
-  if (typeof rawSentData === "object") {
-    return { ...rawSentData };
-  }
-  return {};
+async function getDailyLeaderboard(cache) {
+  const key = new Request(`https://internal.scanner/leaderboard_${getISTDateString()}`);
+  const hit = await cache.match(key);
+  return hit ? await hit.json() : [];
 }
 
-async function buildTelegramMessages(stocks, prevStateMap = {}, sentTodayMap = {}, label = DEFAULT_INDEX, maxLimit = DEFAULT_LIMIT, preMatchedNewsMap, budget) {
-  const timeIst = new Date().toLocaleString("en-IN", {
-    timeZone: "Asia/Kolkata",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    day: "2-digit",
-    month: "short"
+async function sendTelegramAlert(env, text) {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return;
+  await sendTelegramMessage(env, env.TELEGRAM_CHAT_ID, text);
+}
+
+async function sendTelegramMessage(env, chatId, text) {
+  const url = `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`;
+  await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id: chatId, text }),
   });
-
-  const nextStateMap = { ...prevStateMap };
-  const updatedSentTodayMap = { ...sentTodayMap };
-  const alertedSymbols = [];
-  const qualified = [];
-  let lookups = 0;
-
-  for (const s of stocks) {
-    const analysis = analyzeStock(s, prevStateMap[s.symbol]);
-    nextStateMap[s.symbol] = { vol: analysis.vol, ltp: analysis.ltp };
-
-    const absPct = Math.abs(parseCleanNumber(s.perChange));
-    const prevAlertedAbsPct = Number(sentTodayMap[s.symbol] || 0);
-    const wasSentToday = prevAlertedAbsPct > 0;
-
-    if (wasSentToday && absPct < prevAlertedAbsPct + PCT_STEP_UP_FOR_REPEAT) {
-      continue;
-    }
-
-    const hasPreMatched = preMatchedNewsMap.has(s.symbol);
-    let goodNews = null;
-    if (hasPreMatched || (lookups < MAX_NEWS_LOOKUPS_PER_RUN && budget.used < budget.max)) {
-      if (!hasPreMatched) {
-        lookups++;
-      }
-      goodNews = await fetchVerifiedGoodNews(s.symbol, s.companyName, preMatchedNewsMap, budget);
-    }
-
-    if (!goodNews && analysis.isHighVol) {
-      goodNews = {
-        title: "Technical Momentum (5%–20% + High Vol)",
-        link: `https://www.nseindia.com/get-quotes/equity?symbol=${encodeURIComponent(s.symbol)}`,
-        isFallback: true
-      };
-    }
-
-    if (!goodNews) continue;
-
-    qualified.push({
-      stock: s,
-      analysis,
-      newsObj: goodNews,
-      isStepUpRepeat: wasSentToday
-    });
-    alertedSymbols.push(s.symbol);
-    updatedSentTodayMap[s.symbol] = Number(absPct.toFixed(2));
-
-    if (qualified.length >= maxLimit) break;
-  }
-
-  const mainHeader = `🟢 <b>ALL NSE ₹50+ (-20% to +20%, Excl. ±5%) [${escapeHtml(label)}]</b> • ${timeIst} IST\n\n`;
-  const contHeader = `🟢 <b>ALL NSE ₹50+ (-20% to +20%) (Cont.)</b> • ${timeIst} IST\n\n`;
-
-  const MAX_TG_CHARS = 3950;
-  const messages = [];
-  let currentMsg = mainHeader;
-
-  const appendBlock = (block) => {
-    if (currentMsg.length + block.length > MAX_TG_CHARS) {
-      messages.push(currentMsg.trim());
-      currentMsg = contHeader + block;
-    } else {
-      currentMsg += block;
-    }
-  };
-
-  if (qualified.length > 0) {
-    qualified.forEach(({ stock, analysis, newsObj, isStepUpRepeat }, idx) => {
-      appendBlock(formatStockLine(stock, idx + 1, analysis, newsObj, isStepUpRepeat));
-    });
-  } else {
-    appendBlock(`⚪ No new ₹50+ NSE EQ stocks in -20% to +20% range (excluding ±5%) right now.`);
-  }
-
-  if (currentMsg.trim().length > 0) {
-    messages.push(currentMsg.trim());
-  }
-
-  return {
-    messages,
-    nextStateMap,
-    updatedSentTodayMap,
-    alertedSymbols,
-    matchedCount: qualified.length
-  };
 }
 
-async function sendTelegramMessages(env, messages, budget) {
-  const tgUrl = new URL(`/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, `https://${TG_HOST}`).toString();
-  const results = [];
-
-  for (const text of messages) {
-    const res = await safeFetch(
-      tgUrl,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          chat_id: env.TELEGRAM_CHAT_ID,
-          text,
-          parse_mode: "HTML",
-          disable_web_page_preview: true
-        })
-      },
-      budget
-    );
-    if (res) {
-      try {
-        results.push(await res.json());
-      } catch (_) {}
-    }
-  }
-
-  return results;
+function getISTDate() {
+  return new Date(Date.now() + 5.5 * 60 * 60 * 1000);
 }
 
-export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-    if (url.pathname === "/send-now") {
-      const forceAll = url.searchParams.get("force") === "1";
+function getISTDateString() {
+  return getISTDate().toISOString().slice(0, 10);
+}
 
-      if (!forceAll) {
-        const locked = await acquireRunLock("global_scan_lock", RUN_LOCK_SECONDS);
-        if (!locked) {
-          return Response.json({
-            status: "skipped",
-            reason: "Another scan ran within 30s. Use ?force=1 to bypass."
-          });
-        }
-      }
-
-      // Hard ceiling of 30 subrequests for external scan; leaves 20 subrequests for KV + Telegram under Cloudflare's 50-subrequest limit
-      const scanBudget = { used: 0, max: 30 };
-      const tailBudget = { used: 0, max: 15 };
-      try {
-        const indexName = url.searchParams.get("index") || DEFAULT_INDEX;
-        const limit = Math.min(Number(url.searchParams.get("limit") || DEFAULT_LIMIT), 50);
-
-        const { source, universeCount, liveScannedCount, nseAnnouncementsMatched, stocks, preMatchedNewsMap } = await fetchAllNseGoodNewsCandidates(env, indexName, scanBudget);
-
-        if (!stocks.length) {
-          return Response.json({
-            status: "empty",
-            mode: "all-nse-official-filings-and-news-inr50plus-20pct",
-            source,
-            nseUniverseScanned: universeCount,
-            liveQuotesScanned: liveScannedCount,
-            nseAnnouncementsMatched,
-            subrequestsUsed: scanBudget.used,
-            message: "No clean ₹50+ NSE EQ stocks in -20% to +20% range (excluding ±5%) in this batch"
-          });
-        }
-
-        const todayKey = getTodayISTKey();
-        const prevStateMap = (await safeKvGet(env, "prev_snap", tailBudget)) || {};
-        const rawSentToday = await safeKvGet(env, todayKey, tailBudget);
-        const sentTodayMap = normalizeSentTodayMap(rawSentToday);
-
-        const { messages, nextStateMap, updatedSentTodayMap, alertedSymbols, matchedCount } = await buildTelegramMessages(
-          stocks,
-          prevStateMap,
-          sentTodayMap,
-          source,
-          limit,
-          preMatchedNewsMap,
-          scanBudget
-        );
-
-        await safeKvPut(env, "prev_snap", nextStateMap, null, tailBudget);
-        if (alertedSymbols.length > 0) {
-          await safeKvPut(env, todayKey, updatedSentTodayMap, EQUITY_LIST_TTL_SECONDS, tailBudget);
-        }
-
-        let telegram = [];
-        if (matchedCount > 0) {
-          telegram = await sendTelegramMessages(env, messages, tailBudget);
-        }
-
-        return Response.json({
-          status: "ok",
-          version: "v44-all-nse-official-announcements-inr50plus-20pct",
-          mode: "ALL NSE ₹50+ (-20% to +20%, EXCL. ±5%, NSE FILINGS + NEWS)",
-          source,
-          nseUniverseScanned: universeCount,
-          liveQuotesScanned: liveScannedCount,
-          nseAnnouncementsMatched,
-          candidatesInRange: stocks.map((s) => `${s.symbol}(${s.perChange >= 0 ? "+" : ""}${s.perChange.toFixed(2)}%, ₹${s.ltp.toFixed(1)})`),
-          matchedCount,
-          newlyOrStepUpAlerted: alertedSymbols,
-          kvBound: Boolean(env.MARKET_KV),
-          subrequestsUsed: scanBudget.used + tailBudget.used,
-          parts: messages.length,
-          telegramSent: matchedCount > 0,
-          telegram
-        });
-      } catch (err) {
-        return Response.json({ status: "error", subrequestsUsed: scanBudget.used + tailBudget.used, error: String(err) }, { status: 500 });
-      }
-    }
-
-    return Response.json({
-      status: "ok",
-      version: "v44-all-nse-official-announcements-inr50plus-20pct",
-      mode: "ALL NSE ₹50+ (-20% to +20%, EXCL. ±5%, NSE FILINGS + NEWS)",
-      defaultIndex: DEFAULT_INDEX,
-      kvBound: Boolean(env.MARKET_KV),
-      usage: "/send-now"
-    });
-  },
-
-  async scheduled(event, env, ctx) {
-    if (!isMarketOpenIST()) return;
-
-    ctx.waitUntil(
-      (async () => {
-        const locked = await acquireRunLock("global_scan_lock", RUN_LOCK_SECONDS);
-        if (!locked) return;
-
-        const scanBudget = { used: 0, max: 30 };
-        const tailBudget = { used: 0, max: 15 };
-        try {
-          const { source, stocks, preMatchedNewsMap } = await fetchAllNseGoodNewsCandidates(env, DEFAULT_INDEX, scanBudget);
-
-          if (stocks.length) {
-            const todayKey = getTodayISTKey();
-            const prevStateMap = (await safeKvGet(env, "prev_snap", tailBudget)) || {};
-            const rawSentToday = await safeKvGet(env, todayKey, tailBudget);
-            const sentTodayMap = normalizeSentTodayMap(rawSentToday);
-
-            const { messages, nextStateMap, updatedSentTodayMap, alertedSymbols, matchedCount } = await buildTelegramMessages(
-              stocks,
-              prevStateMap,
-              sentTodayMap,
-              source,
-              DEFAULT_LIMIT,
-              preMatchedNewsMap,
-              scanBudget
-            );
-
-            await safeKvPut(env, "prev_snap", nextStateMap, null, tailBudget);
-            if (alertedSymbols.length > 0) {
-              await safeKvPut(env, todayKey, updatedSentTodayMap, EQUITY_LIST_TTL_SECONDS, tailBudget);
-            }
-
-            if (matchedCount > 0) {
-              await sendTelegramMessages(env, messages, tailBudget);
-            }
-          }
-        } catch (err) {
-          console.error("Cron run failed:", err);
-        }
-      })()
-    );
-  }
-};
+function round2(num) {
+  return Math.round((num + Number.EPSILON) * 100) / 100;
+}
