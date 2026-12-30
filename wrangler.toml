@@ -5,11 +5,7 @@ compatibility_date = "2026-12-28"
 [triggers]
 # Cloudflare cron minimum granularity is 1 minute.
 # Running every 2 or 3 minutes alternates: Run 1 = TOP HIGH 50 (+%), Run 2 = TOP LOW 50 (-%) within each 5-min window.
-crons = [
-  "30-59 3 * * 1-5",   # 9:00 AM – 9:29 AM IST (03:30 – 03:59 UTC), every 1 min, Mon–Fri
-  "* 4-9 * * 1-5",     # 9:30 AM – 3:29 PM IST (04:00 – 09:59 UTC), every 1 min, Mon–Fri
-  "0,5 10 * * 1-5"     # 3:30 PM IST (10:00 UTC) final scan & 3:35 PM IST (10:05 UTC) EOD Summary
-]
+crons = ["*/1 3-10 * * 1-5"]
 
 # Bind your KV namespace ID below in Cloudflare Dashboard or here:
 [[kv_namespaces]]
